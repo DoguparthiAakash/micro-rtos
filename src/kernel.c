@@ -1,0 +1,480 @@
+/*
+ * Micro-RTOS kernel core: static task pool, preemptive fixed-priority
+ * scheduler with round-robin time slicing, delay list, direct-to-task
+ * notifications, runtime hooks and diagnostics.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <string.h>
+#include "micro_rtos.h"
+#include "port/port.h"
+
+/* ------------------------------------------------------------------ */
+/* Internal state (all static — no heap)                               */
+/* ------------------------------------------------------------------ */
+static mrtos_tcb_t  *g_pool[MRTOS_MAX_TASKS];
+static mrtos_tcb_t  *g_ready[MRTOS_MAX_PRIORITIES];   /* FIFO per prio */
+static mrtos_tcb_t  *g_ready_tail[MRTOS_MAX_PRIORITIES];
+static uint8_t       g_ready_mask;
+static mrtos_tcb_t  *g_delayed;                       /* sorted by wake_tick */
+static mrtos_tcb_t  *g_notif_wait;                    /* notify-waiters list */
+static mrtos_tcb_t  *g_current;
+static mrtos_tcb_t   g_idle_task;
+static volatile uint32_t g_ticks;
+static volatile uint32_t g_pending_ticks;
+static volatile uint32_t g_switches;
+static volatile uint32_t g_idle_ticks;
+static bool g_started;
+
+void mrtos__scheduler_loop(void);
+
+/* ------------------------------------------------------------------ */
+/* Ready / wait / delay list helpers                                   */
+/* ------------------------------------------------------------------ */
+static void ready_push(mrtos_tcb_t *t)
+{
+    uint32_t p = t->priority;
+    t->next = NULL;
+    t->state = MRTOS_TASK_READY;
+    if (g_ready[p]) {
+        g_ready_tail[p]->next = t;
+        g_ready_tail[p] = t;
+    } else {
+        g_ready[p] = g_ready_tail[p] = t;
+        g_ready_mask |= (uint8_t)(1u << p);
+    }
+}
+
+static mrtos_tcb_t *ready_pop(void)
+{
+    if (!g_ready_mask) return NULL;
+    uint32_t p = (uint32_t)__builtin_ctz(g_ready_mask);
+    mrtos_tcb_t *t = g_ready[p];
+    g_ready[p] = t->next;
+    if (!g_ready[p]) {
+        g_ready_tail[p] = NULL;
+        g_ready_mask &= (uint8_t)~(1u << p);
+    }
+    t->next = NULL;
+    return t;
+}
+
+static void ready_remove(mrtos_tcb_t *t)
+{
+    uint32_t p = t->priority;
+    mrtos_tcb_t **pp = &g_ready[p];
+    while (*pp) {
+        if (*pp == t) { *pp = t->next; break; }
+        pp = &(*pp)->next;
+    }
+    if (g_ready[p] == NULL) {
+        g_ready_tail[p] = NULL;
+        g_ready_mask &= (uint8_t)~(1u << p);
+    }
+    t->next = NULL;
+}
+
+/* Priority-sorted insert (head = highest priority). */
+static void wait_push(mrtos_tcb_t **head, mrtos_tcb_t *t)
+{
+    t->wait_list = head;
+    if (*head == NULL || (*head)->priority >= t->priority) {
+        t->next = *head;
+        *head = t;
+        return;
+    }
+    mrtos_tcb_t *c = *head;
+    while (c->next && c->next->priority < t->priority) c = c->next;
+    t->next = c->next;
+    c->next = t;
+}
+
+static bool wait_remove(mrtos_tcb_t **head, mrtos_tcb_t *t)
+{
+    mrtos_tcb_t **pp = head;
+    while (*pp) {
+        if (*pp == t) { *pp = t->next; t->next = NULL; return true; }
+        pp = &(*pp)->next;
+    }
+    return false;
+}
+
+static void delay_insert(mrtos_tcb_t *t, uint32_t ticks)
+{
+    t->wake_tick = g_ticks + ticks;
+    t->timed_out = false;
+    if (g_delayed == NULL || (int32_t)(t->wake_tick - g_delayed->wake_tick) < 0) {
+        t->delay_next = g_delayed;
+        g_delayed = t;
+        return;
+    }
+    mrtos_tcb_t *c = g_delayed;
+    while (c->delay_next && (int32_t)(t->wake_tick - c->delay_next->wake_tick) >= 0)
+        c = c->delay_next;
+    t->delay_next = c->delay_next;
+    c->delay_next = t;
+}
+
+static void delay_remove(mrtos_tcb_t *t)
+{
+    mrtos_tcb_t **pp = &g_delayed;
+    while (*pp) {
+        if (*pp == t) { *pp = t->delay_next; t->delay_next = NULL; return; }
+        pp = &(*pp)->delay_next;
+    }
+}
+
+/* Detach from wait list + delay list, make ready. Caller holds critical. */
+static void unblock(mrtos_tcb_t *t)
+{
+    if (t->wait_list) wait_remove(t->wait_list, t);
+    t->wait_list = NULL;
+    if (t->state == MRTOS_TASK_BLOCKED) delay_remove(t);
+    t->delay_next = NULL;
+    ready_push(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* Blocking primitive used by all sync primitives                      */
+/* ------------------------------------------------------------------ */
+mrtos_err_t mrtos__block_current(mrtos_tcb_t **wait_list, uint32_t timeout)
+{
+    uint32_t cs = mrtos_enter_critical();
+    mrtos_tcb_t *t = g_current;
+    if (wait_list) wait_push(wait_list, t);
+    t->state = MRTOS_TASK_BLOCKED;
+    t->timed_out = false;
+    if (timeout != MRTOS_WAIT_FOREVER) delay_insert(t, timeout);
+    g_current = NULL;
+    mrtos_exit_critical(cs);
+    port_park();
+    return t->timed_out ? MRTOS_ERR_TIMEOUT : MRTOS_OK;
+}
+
+/* Ready a BLOCKED task that is already detached from its wait list.
+ * Caller must hold the critical section. */
+void mrtos__unblock_ready(mrtos_tcb_t *t)
+{
+    if (t->state == MRTOS_TASK_BLOCKED) {
+        delay_remove(t);
+        t->delay_next = NULL;
+        ready_push(t);
+    }
+}
+
+void mrtos__wake(mrtos_tcb_t *t)
+{
+    uint32_t cs = mrtos_enter_critical();
+    if (t->state == MRTOS_TASK_BLOCKED) unblock(t);
+    mrtos_exit_critical(cs);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tick processing (runs in scheduler context inside critical section) */
+/* ------------------------------------------------------------------ */
+void mrtos__tick_pending_inc(void) { g_pending_ticks++; }
+void mrtos__timer_init(void);
+void mrtos__timer_process(void);
+
+static void process_ticks(void)
+{
+    uint32_t n = g_pending_ticks;
+    g_pending_ticks = 0;
+    g_ticks += n;
+
+    /* wake expired waits/delays */
+    while (g_delayed && (int32_t)(g_ticks - g_delayed->wake_tick) >= 0) {
+        mrtos_tcb_t *t = g_delayed;
+        delay_remove(t);
+        if (t->state == MRTOS_TASK_BLOCKED) {
+            if (t->wait_list) wait_remove(t->wait_list, t);
+            t->wait_list = NULL;
+            t->timed_out = true;
+            ready_push(t);
+        }
+    }
+    mrtos__timer_process();
+    mrtos_hook_tick();
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheduler (runs in port scheduler context)                          */
+/* ------------------------------------------------------------------ */
+void mrtos__scheduler_loop(void)
+{
+    for (;;) {
+        uint32_t cs = mrtos_enter_critical();
+        if (g_pending_ticks) process_ticks();
+        mrtos_exit_critical(cs);
+
+        cs = mrtos_enter_critical();
+        mrtos_tcb_t *t = ready_pop();
+        mrtos_exit_critical(cs);
+
+        if (t == NULL) {
+            port_idle();    /* cannot happen: idle is lowest prio */
+            continue;
+        }
+        t->state = MRTOS_TASK_RUNNING;
+        g_current = t;
+        t->switches++;
+        g_switches++;
+        mrtos_hook_dispatch(t);
+        port_dispatch(t);
+        /* If the tick handler preempted the task mid-run it landed back
+         * here with state still RUNNING: re-queue it (round-robin). */
+        if (t->state == MRTOS_TASK_RUNNING) {
+            cs = mrtos_enter_critical();
+            ready_push(t);
+            mrtos_exit_critical(cs);
+        }
+        g_current = NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Idle task                                                           */
+/* ------------------------------------------------------------------ */
+static void idle_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        g_idle_ticks++;
+        mrtos_hook_idle();
+        port_idle();
+        mrtos_task_yield();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Core API                                                            */
+/* ------------------------------------------------------------------ */
+void mrtos_init(void)
+{
+    memset(g_pool, 0, sizeof(g_pool));
+    memset(g_ready, 0, sizeof(g_ready));
+    memset(g_ready_tail, 0, sizeof(g_ready_tail));
+    memset(&g_idle_task, 0, sizeof(g_idle_task));
+    g_ready_mask = 0;
+    g_delayed = NULL;
+    g_notif_wait = NULL;
+    g_current = NULL;
+    g_ticks = 0;
+    g_pending_ticks = 0;
+    g_switches = 0;
+    g_idle_ticks = 0;
+    g_started = false;
+    mrtos__timer_init();
+    port_init();
+}
+
+mrtos_err_t mrtos_task_create(mrtos_tcb_t *task, const char *name,
+                              void (*entry)(void *), void *param,
+                              mrtos_prio_t priority)
+{
+    if (task == NULL || entry == NULL || name == NULL) return MRTOS_ERR_INVALID_PARAM;
+    if (priority >= MRTOS_MAX_PRIORITIES)  return MRTOS_ERR_INVALID_PARAM;
+
+    int slot = -1;
+    uint32_t cs = mrtos_enter_critical();
+    for (int i = 0; i < MRTOS_MAX_TASKS; i++) {
+        if (g_pool[i] == NULL) { slot = i; g_pool[i] = task; break; }
+    }
+    mrtos_exit_critical(cs);
+    if (slot < 0) return MRTOS_ERR_NO_MEMORY;
+
+    memset(task, 0, sizeof(*task));
+    strncpy(task->name, name, MRTOS_NAME_LEN - 1);
+    task->entry = entry;
+    task->param = param;
+    task->priority = priority;
+    task->base_priority = priority;
+    task->state = MRTOS_TASK_READY;
+
+    port_task_setup(task, slot, entry, param);
+
+    cs = mrtos_enter_critical();
+    ready_push(task);
+    mrtos_exit_critical(cs);
+    return MRTOS_OK;
+}
+
+void mrtos_start(void)
+{
+    memset(&g_idle_task, 0, sizeof(g_idle_task));
+    strncpy(g_idle_task.name, "idle", MRTOS_NAME_LEN - 1);
+    g_idle_task.entry = idle_task;
+    g_idle_task.priority = MRTOS_PRIO_IDLE;
+    g_idle_task.state = MRTOS_TASK_READY;
+    g_idle_task.ctx = NULL;
+    port_task_setup(&g_idle_task, MRTOS_SLOT_IDLE, idle_task, NULL);
+
+    uint32_t cs = mrtos_enter_critical();
+    ready_push(&g_idle_task);
+    mrtos_exit_critical(cs);
+
+    g_started = true;
+    port_start();                           /* never returns */
+}
+
+void mrtos_task_exit(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    mrtos_tcb_t *t = g_current;
+    if (t) {
+        t->state = MRTOS_TASK_TERMINATED;
+        for (int i = 0; i < MRTOS_MAX_TASKS; i++)
+            if (g_pool[i] == t) { g_pool[i] = NULL; break; }
+        /* detach from any wait/delay list it may still be on */
+        if (t->wait_list) wait_remove(t->wait_list, t);
+        t->wait_list = NULL;
+        delay_remove(t);
+    }
+    g_current = NULL;
+    mrtos_exit_critical(cs);
+    port_park();
+    for (;;) {}                             /* unreachable */
+}
+
+void mrtos_task_delay(uint32_t ticks)
+{
+    if (!g_started || ticks == 0) { mrtos_task_yield(); return; }
+    uint32_t cs = mrtos_enter_critical();
+    mrtos_tcb_t *t = g_current;
+    t->state = MRTOS_TASK_BLOCKED;
+    t->timed_out = false;
+    delay_insert(t, ticks);
+    g_current = NULL;
+    mrtos_exit_critical(cs);
+    port_park();
+}
+
+void mrtos_task_delay_ms(uint32_t ms)
+{
+    mrtos_task_delay((uint32_t)(((uint64_t)ms * MRTOS_TICK_RATE_HZ + 999) / 1000));
+}
+
+void mrtos_task_yield(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    mrtos_tcb_t *t = g_current;
+    if (t) {
+        g_current = NULL;
+        ready_push(t);
+        mrtos_exit_critical(cs);
+        port_park();
+        return;
+    }
+    mrtos_exit_critical(cs);
+}
+
+void mrtos_task_suspend(mrtos_tcb_t *task)
+{
+    uint32_t cs = mrtos_enter_critical();
+    mrtos_tcb_t *t = (task == NULL) ? g_current : task;
+    if (t == NULL || t->state == MRTOS_TASK_TERMINATED) { mrtos_exit_critical(cs); return; }
+
+    if (t->state == MRTOS_TASK_BLOCKED) {
+        if (t->wait_list) wait_remove(t->wait_list, t);
+        t->wait_list = NULL;
+        delay_remove(t);
+    } else if (t->state == MRTOS_TASK_READY) {
+        ready_remove(t);
+    }
+    t->state = MRTOS_TASK_SUSPENDED;
+    t->next = NULL;
+    if (t == g_current) {
+        g_current = NULL;
+        mrtos_exit_critical(cs);
+        port_park();
+        return;
+    }
+    mrtos_exit_critical(cs);
+}
+
+void mrtos_task_resume(mrtos_tcb_t *task)
+{
+    uint32_t cs = mrtos_enter_critical();
+    if (task && task->state == MRTOS_TASK_SUSPENDED) ready_push(task);
+    mrtos_exit_critical(cs);
+}
+
+mrtos_tcb_t *mrtos_task_current(void) { return g_current; }
+
+mrtos_prio_t mrtos_task_priority(mrtos_tcb_t *task)
+{
+    return task ? task->priority : (mrtos_prio_t)0;
+}
+
+/* Re-queue a READY task at a new priority (mutex priority inheritance). */
+void mrtos__set_priority(mrtos_tcb_t *t, mrtos_prio_t p)
+{
+    uint32_t cs = mrtos_enter_critical();
+    if (t->state == MRTOS_TASK_READY) {
+        ready_remove(t);
+        t->priority = p;
+        ready_push(t);
+    } else {
+        t->priority = p;
+    }
+    mrtos_exit_critical(cs);
+}
+
+uint32_t mrtos_tick_count(void) { return g_ticks; }
+uint32_t mrtos_uptime_ms(void)  { return (uint32_t)(((uint64_t)g_ticks * 1000u) / MRTOS_TICK_RATE_HZ); }
+
+/* ------------------------------------------------------------------ */
+/* Direct-to-task notifications                                        */
+/* ------------------------------------------------------------------ */
+mrtos_err_t mrtos_notify(mrtos_tcb_t *task, uint32_t value)
+{
+    if (task == NULL || task->state == MRTOS_TASK_TERMINATED) return MRTOS_ERR_INVALID_PARAM;
+    uint32_t cs = mrtos_enter_critical();
+    task->notif_value = value;
+    task->notif_pending = true;
+    bool waiting = (task->wait_list == &g_notif_wait);
+    mrtos_exit_critical(cs);
+    if (waiting) mrtos__wake(task);
+    return MRTOS_OK;
+}
+
+mrtos_err_t mrtos_notify_wait(uint32_t timeout, uint32_t *value_out)
+{
+    mrtos_err_t err = mrtos__block_current(&g_notif_wait, timeout);
+    mrtos_tcb_t *t = g_current;
+    if (err == MRTOS_OK && t && t->notif_pending) {
+        t->notif_pending = false;
+        if (value_out) *value_out = t->notif_value;
+    } else {
+        t->notif_pending = false;   /* timed out */
+    }
+    return err;
+}
+
+mrtos_err_t mrtos_notify_clear(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    g_current->notif_pending = false;
+    mrtos_exit_critical(cs);
+    return MRTOS_OK;
+}
+
+void mrtos_get_stats(mrtos_stats_t *out)
+{
+    if (!out) return;
+    uint32_t cs = mrtos_enter_critical();
+    out->ticks      = g_ticks;
+    out->switches   = g_switches;
+    out->idle_ticks = g_idle_ticks;
+    out->tasks = 0;
+    for (int i = 0; i < MRTOS_MAX_TASKS; i++)
+        if (g_pool[i]) out->tasks++;
+    mrtos_exit_critical(cs);
+}
+
+/* ------------------------------------------------------------------ */
+/* Weak hooks                                                          */
+/* ------------------------------------------------------------------ */
+__attribute__((weak)) void mrtos_hook_idle(void) {}
+__attribute__((weak)) void mrtos_hook_tick(void) {}
+__attribute__((weak)) void mrtos_hook_dispatch(mrtos_tcb_t *t) { (void)t; }
