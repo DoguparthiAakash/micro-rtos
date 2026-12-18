@@ -25,8 +25,13 @@ static volatile uint32_t g_pending_ticks;
 static volatile uint32_t g_switches;
 static volatile uint32_t g_idle_ticks;
 static bool g_started;
+#if MRTOS_TIMING_JITTER_STATS
+static volatile uint32_t g_jitter_max;      /* worst wake-up lateness (ticks) */
+static volatile uint32_t g_jitter_events;
+#endif
 
 void mrtos__scheduler_loop(void);
+void mrtos__fault_task_exit(void);
 
 /* ------------------------------------------------------------------ */
 /* Ready / wait / delay list helpers                                   */
@@ -176,6 +181,21 @@ void mrtos__tick_pending_inc(void) { g_pending_ticks++; }
 void mrtos__timer_init(void);
 void mrtos__timer_process(void);
 
+/* Measured wake-up lateness for timed wake-ups: how many ticks after
+ * the scheduled point the task actually became ready. On a properly
+ * configured hardware port this stays at 0-1 ticks. */
+static void record_jitter(mrtos_tcb_t *t)
+{
+#if MRTOS_TIMING_JITTER_STATS
+    uint32_t j = g_ticks - t->wake_tick;
+    if (j > g_jitter_max) g_jitter_max = j;
+    g_jitter_events++;
+#else
+    (void)t;
+#endif
+}
+
+MRTOS_HOT
 static void process_ticks(void)
 {
     uint32_t n = g_pending_ticks;
@@ -190,6 +210,7 @@ static void process_ticks(void)
             if (t->wait_list) wait_remove(t->wait_list, t);
             t->wait_list = NULL;
             t->timed_out = true;
+            record_jitter(t);
             ready_push(t);
         }
     }
@@ -200,6 +221,7 @@ static void process_ticks(void)
 /* ------------------------------------------------------------------ */
 /* Scheduler (runs in port scheduler context)                          */
 /* ------------------------------------------------------------------ */
+MRTOS_HOT
 void mrtos__scheduler_loop(void)
 {
     for (;;) {
@@ -263,6 +285,10 @@ void mrtos_init(void)
     g_pending_ticks = 0;
     g_switches = 0;
     g_idle_ticks = 0;
+#if MRTOS_TIMING_JITTER_STATS
+    g_jitter_max = 0;
+    g_jitter_events = 0;
+#endif
     g_started = false;
     mrtos__timer_init();
     port_init();
@@ -329,6 +355,7 @@ void mrtos_task_exit(void)
         if (t->wait_list) wait_remove(t->wait_list, t);
         t->wait_list = NULL;
         delay_remove(t);
+        mrtos__fault_task_exit();           /* release its try/catch frames */
     }
     g_current = NULL;
     mrtos_exit_critical(cs);
@@ -469,7 +496,31 @@ void mrtos_get_stats(mrtos_stats_t *out)
     out->tasks = 0;
     for (int i = 0; i < MRTOS_MAX_TASKS; i++)
         if (g_pool[i]) out->tasks++;
+#if MRTOS_TIMING_JITTER_STATS
+    out->jitter_max = g_jitter_max;
+    out->jitter_events = g_jitter_events;
+#endif
     mrtos_exit_critical(cs);
+}
+
+/* Compile-time build/hardware configuration report. */
+const char *mrtos_build_info(void)
+{
+#ifdef MRTOS_PROFILE_TINY
+    return "mrtos " MRTOS_HW_NAME " profile=tiny"
+           " tick="      MRTOS_STRINGIFY(MRTOS_TICK_RATE_HZ) "Hz"
+           " tasks="     MRTOS_STRINGIFY(MRTOS_MAX_TASKS)
+           " heap="      MRTOS_STRINGIFY(MRTOS_HEAP_SIZE)
+           " try_depth=" MRTOS_STRINGIFY(MRTOS_TRY_DEPTH)
+           " opt="       MRTOS_STRINGIFY(MRTOS_OPT_LEVEL);
+#else
+    return "mrtos " MRTOS_HW_NAME " profile=std"
+           " tick="      MRTOS_STRINGIFY(MRTOS_TICK_RATE_HZ) "Hz"
+           " tasks="     MRTOS_STRINGIFY(MRTOS_MAX_TASKS)
+           " heap="      MRTOS_STRINGIFY(MRTOS_HEAP_SIZE)
+           " try_depth=" MRTOS_STRINGIFY(MRTOS_TRY_DEPTH)
+           " opt="       MRTOS_STRINGIFY(MRTOS_OPT_LEVEL);
+#endif
 }
 
 /* ------------------------------------------------------------------ */
