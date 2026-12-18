@@ -137,6 +137,110 @@ static void pi_high_task(void *arg)
     mrtos_mutex_unlock(&pi_lock);
 }
 
+/* --- fault handling --- */
+static volatile mrtos_err_t g_caught_err;
+static volatile int g_catch_ran;
+static mrtos_tcb_t *g_bad_task;
+static volatile mrtos_err_t g_uncaught_err;
+
+static void thrower_fn(void)                    /* throws from a callee */
+{
+    mrtos_throw(MRTOS_ERR_NO_RESOURCE);
+}
+static void bad_task(void *arg)
+{
+    (void)arg;
+    g_bad_task = mrtos_task_current();
+    mrtos_throw(MRTOS_ERR_BUSY);                /* uncaught: task must die */
+    g_catch_ran = -1;                           /* must never run          */
+}
+static void uncaught_hook(mrtos_err_t err)
+{
+    g_uncaught_err = err;
+}
+
+/* --- memory dumper --- */
+static volatile int g_mem_ok;
+static void mem_task(void *arg)
+{
+    (void)arg;
+    int ok = 1;
+    size_t free0 = mrtos_mem_free_bytes();
+    uint32_t leaks0 = mrtos_mem_leak_count();
+
+    char *a = mrtos_mem_alloc(64);
+    uint32_t *b = mrtos_mem_calloc(4, 4);
+    ok &= (a != NULL && b != NULL);
+    ok &= (b[0] == 0 && b[3] == 0);             /* calloc zeroed           */
+    ok &= (mrtos_mem_leak_count() == leaks0 + 2);
+
+    memset(a, 0x42, 64);
+    ok &= (free0 - mrtos_mem_free_bytes() <= 128);   /* used some */
+
+    mrtos_mem_free(a);
+    mrtos_mem_free(b);
+    ok &= (mrtos_mem_leak_count() == leaks0);
+    ok &= (mrtos_mem_free_bytes() == free0);    /* memory reclaimed        */
+
+    /* fragmentation: alloc/free/alloc pattern, then defrag */
+    void *p1 = mrtos_mem_alloc(32);
+    void *p2 = mrtos_mem_alloc(32);
+    void *p3 = mrtos_mem_alloc(32);
+    ok &= (p1 && p2 && p3);
+    mrtos_mem_free(p2);                          /* hole in the middle     */
+    mrtos_mem_defrag();                          /* merge free blocks      */
+    void *p4 = mrtos_mem_alloc(96);              /* needs a merged region  */
+    ok &= (p4 != NULL);
+    mrtos_mem_free(p1); mrtos_mem_free(p3); mrtos_mem_free(p4);
+
+    mrtos_err_t fe = mrtos_mem_free((char *)p1 + 1); /* foreign pointer    */
+    ok &= (fe == MRTOS_ERR_INVALID_PARAM);
+    g_mem_ok = ok;
+}
+
+/* --- service manager --- */
+static mrtos_svc_t svcA, svcB;
+static mrtos_sem_t stall_sem;
+static void svc_beater(void *arg)
+{
+    mrtos_svc_t *self = (mrtos_svc_t *)arg;
+    for (;;) {
+        mrtos_svc_heartbeat(self);
+        mrtos_task_delay_ms(20);
+    }
+}
+static void svc_staller(void *arg)          /* beats once, then stalls */
+{
+    mrtos_svc_t *self = (mrtos_svc_t *)arg;
+    mrtos_svc_heartbeat(self);
+    mrtos_task_delay_ms(1000);              /* window is 100 ticks: fault */
+}
+
+/* --- inter-device communication bus (opt-in) --- */
+#if MRTOS_ENABLE_NETBUS
+static mrtos_bus_t busA, busB;
+static char g_bus_rx[MRTOS_BUS_MAX_PAYLOAD + 1];
+static volatile uint8_t g_bus_src, g_bus_bc;
+static void bus_rx_cb(const mrtos_bus_frame_t *frm, void *user)
+{
+    (void)user;
+    memcpy(g_bus_rx, frm->payload, frm->len);
+    g_bus_rx[frm->len] = 0;
+    g_bus_src = frm->src;
+    if (frm->dst == MRTOS_BUS_BROADCAST) g_bus_bc = 1;
+}
+static mrtos_err_t link_a_send(const uint8_t *raw, size_t len, void *ctx)
+{
+    (void)ctx;
+    return mrtos_bus_rx_frame(&busB, raw, len);   /* cross-wired links */
+}
+static mrtos_err_t link_b_send(const uint8_t *raw, size_t len, void *ctx)
+{
+    (void)ctx;
+    return mrtos_bus_rx_frame(&busA, raw, len);
+}
+#endif
+
 /* =================== runner =================== */
 static void runner_task(void *arg)
 {
@@ -196,6 +300,137 @@ static void runner_task(void *arg)
     mrtos_task_delay_ms(200);
     check(g_low_prio_boosted == PI_PRIO_HIGH, "owner boosted to waiter priority");
     check(g_low_prio_restored == PI_PRIO_LOW, "owner priority restored after unlock");
+
+    printf("--- try / catch fault handling ---\n");
+    g_catch_ran = 0;
+    MRTOS_TRY {
+        thrower_fn();
+        g_catch_ran = -1;                       /* must be skipped         */
+    } MRTOS_CATCH(e) {
+        g_caught_err = e;
+        g_catch_ran = 1;
+    } MRTOS_ENDTRY;
+    check(g_catch_ran == 1, "catch block ran after throw from callee");
+    check(g_caught_err == MRTOS_ERR_NO_RESOURCE, "thrown error code delivered");
+
+    g_caught_err = MRTOS_OK;
+    MRTOS_TRY {
+        MRTOS_TRY {
+            MRTOS_VERIFY(1 + 1 == 3);           /* inner VERIFY fails      */
+        } MRTOS_CATCH(e) {
+            g_caught_err = e;                   /* caught by inner handler */
+            mrtos_throw(MRTOS_ERR_TIMEOUT);     /* rethrow to outer        */
+        } MRTOS_ENDTRY;
+        g_caught_err = MRTOS_ERR_GENERIC;
+    } MRTOS_CATCH(e2) {
+        g_caught_err = e2;
+    } MRTOS_ENDTRY;
+    check(g_caught_err == MRTOS_ERR_TIMEOUT, "nested try + rethrow unwinds");
+
+    MRTOS_TRY {
+        mrtos_throw(MRTOS_ERR_NO_MEMORY);
+    } MRTOS_CATCH(e) {
+        (void)e;
+    } MRTOS_ENDTRY;
+    check(mrtos_last_error() == MRTOS_ERR_NO_MEMORY, "last_error recorded");
+
+    printf("--- uncaught throw terminates the task ---\n");
+    mrtos_hook_uncaught = uncaught_hook;
+    mrtos_stats_t s1, s2;
+    mrtos_get_stats(&s1);
+    mrtos_task_create(&tD, "bad", bad_task, NULL, 3);
+    mrtos_task_delay_ms(100);
+    mrtos_get_stats(&s2);
+    check(g_uncaught_err == MRTOS_ERR_BUSY, "uncaught fault reported via hook");
+    check(s2.tasks == s1.tasks && g_catch_ran == 1,
+          "faulting task terminated, code after throw not reached");
+    mrtos_hook_uncaught = 0;                    /* restore default hook    */
+
+    printf("--- memory dumper / leak tracking ---\n");
+    mrtos_mem_init();
+    g_mem_ok = 0;
+    mrtos_task_create(&tA, "mem", mem_task, NULL, 3);
+    mrtos_task_delay_ms(100);
+    check(g_mem_ok == 1, "alloc/calloc/free/defrag round-trip");
+    check(mrtos_mem_leak_count() == 0, "no leaks after frees");
+    mrtos_mem_dump();
+
+    printf("--- deterministic timing (jitter) ---\n");
+    mrtos_stats_t stj;
+    mrtos_get_stats(&stj);
+#if MRTOS_TIMING_JITTER_STATS
+    check(stj.jitter_events > 0 && stj.jitter_max <= 10,
+          "timed wake-ups observed, jitter within budget");
+    printf("  jitter: max=%u ticks over %u wake-ups\n",
+           (unsigned)stj.jitter_max, (unsigned)stj.jitter_events);
+#endif
+    printf("  build: %s\n", mrtos_build_info());
+
+    printf("--- service manager ---\n");
+    mrtos_sem_init(&stall_sem, 0);
+    mrtos_svc_register(&svcA, "beater",  &tC, svc_beater,  &svcA, 3,
+                       MRTOS_MS_TO_TICKS(200), 0);
+    mrtos_svc_register(&svcB, "staller", &tD, svc_staller, &svcB, 3,
+                       MRTOS_MS_TO_TICKS(100), MRTOS_SVC_F_AUTO_RESTART);
+    check(mrtos_svc_start(&svcA) == MRTOS_OK, "service A started");
+    check(mrtos_svc_start(&svcB) == MRTOS_OK, "service B started");
+    mrtos_task_delay_ms(50);
+    check(mrtos_svc_count_running() == 2, "two services running");
+    check(mrtos_svc_state(&svcA) == MRTOS_SVC_RUNNING, "service A healthy");
+
+    mrtos_task_delay_ms(150);               /* staller's beat window (100) expires */
+    uint32_t ev = mrtos_svc_check_health();
+    check(ev == 1, "stalled service detected by health check");
+    check(mrtos_svc_state(&svcB) == MRTOS_SVC_RUNNING && svcB.restarts == 1,
+          "stalled service auto-restarted");
+    check(mrtos_svc_check_health() == 0, "healthy run: no spurious faults");
+
+    mrtos_svc_stop(&svcA);
+    check(mrtos_svc_state(&svcA) == MRTOS_SVC_STOPPED &&
+          mrtos_svc_count_running() == 1, "service stopped on demand");
+    check(mrtos_svc_start(&svcA) == MRTOS_OK &&
+          mrtos_svc_count_running() == 2, "service resumed after stop");
+    mrtos_svc_dump();
+
+#if MRTOS_ENABLE_NETBUS
+    printf("--- inter-device communication bus ---\n");
+    mrtos_bus_link_t la = { link_a_send, NULL };
+    mrtos_bus_link_t lb = { link_b_send, NULL };
+    check(mrtos_bus_init(&busA, 1, &la) == MRTOS_OK, "device A on bus");
+    check(mrtos_bus_init(&busB, 2, &lb) == MRTOS_OK, "device B on bus");
+    check(mrtos_bus_subscribe(&busB, 0x42, bus_rx_cb, NULL) == MRTOS_OK,
+          "device B subscribes to type 0x42");
+
+    g_bus_bc = 0;
+    mrtos_bus_send(&busA, 2, 0x42, "hello", 5);
+    check(strcmp(g_bus_rx, "hello") == 0 && g_bus_src == 1,
+          "unicast A->B delivered with payload + sender id");
+
+    mrtos_bus_send(&busA, MRTOS_BUS_BROADCAST, 0x42, "bcast", 5);
+    check(strcmp(g_bus_rx, "bcast") == 0 && g_bus_bc == 1,
+          "broadcast frame received");
+
+    mrtos_bus_node_t *p = mrtos_bus_peer(&busB, 1);
+    check(p != NULL && p->alive, "peer A tracked by device B");
+
+    /* corrupted frame: CRC must catch it */
+    uint8_t bad[8] = { 2, 1, 0x42, 9, 1, 0x00 /* wrong crc */, 'X', 0 };
+    mrtos_err_t ce = mrtos_bus_rx_frame(&busB, bad, 7);
+    check(ce == MRTOS_ERR_GENERIC && busB.crc_errors == 1,
+          "corrupted frame rejected by CRC-8");
+
+    mrtos_bus_unsubscribe(&busB, 0x42);
+    mrtos_bus_send(&busA, 2, 0x42, "lost", 4);
+    check(busB.rx_drops >= 1 && strcmp(g_bus_rx, "bcast") == 0,
+          "frame with no subscriber is dropped, callback not fired");
+    mrtos_bus_dump(&busA);
+    mrtos_bus_dump(&busB);
+#else
+    printf("--- inter-device bus: compiled OUT (default) ---\n");
+    mrtos_bus_t b;
+    check(mrtos_bus_init(&b, 1, NULL) == MRTOS_ERR_NOT_INITIALIZED,
+          "bus API disabled by default returns NOT_INITIALIZED");
+#endif
 
     /* ---- report ---- */
     printf("=====================\n");
