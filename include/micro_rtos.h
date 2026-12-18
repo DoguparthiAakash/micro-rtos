@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
 #define MRTOS_VERSION_MINOR 0
@@ -44,6 +45,8 @@
 
 #define MRTOS_NAME_LEN          12
 #define MRTOS_WAIT_FOREVER      0u      /* block indefinitely            */
+
+#include "mrtos_config.h"       /* HW profile, optimization, assertions */
 
 /* Task priorities: 0 = highest */
 typedef uint8_t mrtos_prio_t;
@@ -265,11 +268,176 @@ typedef struct {
     uint32_t switches;              /* total context switches            */
     uint32_t ticks;                 /* total ticks                       */
     uint32_t idle_ticks;            /* ticks spent in idle               */
+#if MRTOS_TIMING_JITTER_STATS
+    uint32_t jitter_max;            /* worst wake-up lateness in ticks   */
+    uint32_t jitter_events;         /* timed wake-ups measured           */
+#endif
 } mrtos_stats_t;
 void mrtos_get_stats(mrtos_stats_t *out);
+
+/* ------------------------------------------------------------------ */
+/* Compile-time optimization knobs                                     */
+/* ------------------------------------------------------------------ */
+/* Report the build configuration the kernel was compiled with. */
+const char *mrtos_build_info(void);
+
+/* ------------------------------------------------------------------ */
+/* Fault handling: try/catch-style error unwinding (setjmp based)      */
+/* ------------------------------------------------------------------ */
+/* Usage:
+ *     MRTOS_TRY {
+ *         ... code that may mrtos_throw() or fail ...
+ *     } MRTOS_CATCH (_mrtos_err) {
+ *         ... recovery: the catch variable holds the thrown code ...
+ *     } MRTOS_ENDTRY;
+ * Frames live in a static per-kernel pool: no heap is used. A throw
+ * from any function called inside the TRY block unwinds here; the
+ * thrown frame is popped by mrtos_throw() itself, so rethrowing from
+ * the CATCH block propagates to the enclosing handler. Do not leave
+ * the TRY block via return/break on the success path (the frame would
+ * leak until the task exits). */
+jmp_buf *mrtos_try_begin(void);             /* push a frame, returns its buf */
+void     mrtos_try_end(void);               /* pop one frame (done by macro) */
+void     mrtos_throw(mrtos_err_t err) __attribute__((noreturn));
+mrtos_err_t mrtos_last_error(void);         /* last thrown (uncaught) code   */
+
+#define MRTOS_TRY        \
+    do { mrtos_err_t _mrtos_err = (mrtos_err_t)setjmp(*mrtos_try_begin()); \
+         if (_mrtos_err == MRTOS_OK) {
+#define MRTOS_CATCH(errvar) \
+         } else { mrtos_err_t (errvar) = _mrtos_err; {
+#define MRTOS_ENDTRY \
+         } } if (_mrtos_err == MRTOS_OK) mrtos_try_end(); } while (0)
+
+/* Assert a condition inside a TRY block: throws on failure. */
+#define MRTOS_VERIFY(expr) \
+    do { if (MRTOS_UNLIKELY(!(expr))) mrtos_throw(MRTOS_ERR_GENERIC); } while (0)
+
+/* Fault statistics / uncaught-fault hook (runtime-installable pointer). */
+void mrtos_get_fault_stats(uint32_t *throws, uint32_t *catches);
+extern void (*mrtos_hook_uncaught)(mrtos_err_t err);
+
+/* ------------------------------------------------------------------ */
+/* Static heap + memory dumper (leak detection, defragmentation)       */
+/* ------------------------------------------------------------------ */
+mrtos_err_t mrtos_mem_init(void);
+void       *mrtos_mem_alloc(size_t size);
+void       *mrtos_mem_calloc(size_t n, size_t size);
+mrtos_err_t mrtos_mem_free(void *p);        /* returns MRTOS_ERR_INVALID_PARAM for foreign ptrs */
+void        mrtos_mem_defrag(void);         /* merge adjacent free blocks      */
+size_t      mrtos_mem_used_bytes(void);
+size_t      mrtos_mem_free_bytes(void);
+uint32_t    mrtos_mem_leak_count(void);     /* blocks allocated but never freed */
+void        mrtos_mem_dump(void);           /* human-readable memory report    */
+
+/* Diagnostics output hook (weak: defaults to printf on the POSIX port).
+ * Override on bare metal to route to UART / RTT / ITM. */
+void mrtos_dbg_print(const char *fmt, ...) __attribute__((format(printf,1,2)));
+
+/* ------------------------------------------------------------------ */
+/* Service manager — efficient lifecycle management for task services  */
+/* ------------------------------------------------------------------ */
+/* A "service" is a named long-running task with a health contract: the
+ * task periodically calls mrtos_svc_heartbeat(), and a health check
+ * detects stalled services, marks them FAULTED and (optionally, with
+ * MRTOS_SVC_F_AUTO_RESTART) restarts them. Zero heap usage: the caller
+ * owns the static TCB and the registry is a static slot list. */
+typedef enum {
+    MRTOS_SVC_STOPPED = 0,
+    MRTOS_SVC_RUNNING,
+    MRTOS_SVC_FAULTED
+} mrtos_svc_state_t;
+
+typedef struct mrtos_service {
+    const char         *name;
+    mrtos_tcb_t        *task;               /* caller-owned static TCB     */
+    void             (*entry)(void *);
+    void               *arg;
+    mrtos_prio_t        prio;
+    volatile mrtos_svc_state_t state;
+    volatile uint32_t   last_beat;          /* tick of last heartbeat      */
+    uint32_t            beat_timeout;       /* ticks; 0 = no watchdog      */
+    uint8_t             flags;              /* MRTOS_SVC_F_*               */
+    uint8_t             restarts;           /* auto-restart count          */
+    bool                has_task;           /* TCB already created once    */
+} mrtos_svc_t;
+
+mrtos_err_t mrtos_svc_register(mrtos_svc_t *s, const char *name,
+                               mrtos_tcb_t *tcb, void (*entry)(void *),
+                               void *arg, mrtos_prio_t prio,
+                               uint32_t beat_timeout, uint8_t flags);
+mrtos_err_t mrtos_svc_start(mrtos_svc_t *s);
+mrtos_err_t mrtos_svc_stop(mrtos_svc_t *s);
+mrtos_err_t mrtos_svc_restart(mrtos_svc_t *s);
+void        mrtos_svc_heartbeat(mrtos_svc_t *s);    /* call from the task */
+mrtos_svc_state_t mrtos_svc_state(const mrtos_svc_t *s);
+uint32_t    mrtos_svc_check_health(void);   /* scan registry; returns # of
+                                             * faulted (or restarted) svcs */
+uint32_t    mrtos_svc_count_running(void);
+void        mrtos_svc_dump(void);           /* full registry report       */
 
 /* Critical sections (port-level: mask the tick source) */
 uint32_t mrtos_enter_critical(void);
 void     mrtos_exit_critical(uint32_t state);
+
+/* ------------------------------------------------------------------ */
+/* Inter-device communication bus (ESP-NOW-style) — OFF by default     */
+/* ------------------------------------------------------------------ */
+/* Types are always declared so applications compile against them;
+ * the implementation is compiled out unless -DMRTOS_ENABLE_NETBUS=1,
+ * in which case the API returns MRTOS_ERR_NOT_INITIALIZED. */
+#define MRTOS_BUS_BROADCAST     0xFFu   /* dst = every device           */
+#define MRTOS_BUS_MAX_FRAME     (6 + MRTOS_BUS_MAX_PAYLOAD)
+
+typedef struct mrtos_bus_frame {
+    uint8_t dst;                    /* node id or MRTOS_BUS_BROADCAST     */
+    uint8_t src;                    /* sender node id                     */
+    uint8_t type;                   /* application-defined message type   */
+    uint8_t seq;                    /* sender sequence counter (wraps)    */
+    uint8_t len;                    /* payload bytes (0..MAX_PAYLOAD)     */
+    uint8_t crc;                    /* CRC-8 over all preceding fields    */
+    uint8_t payload[MRTOS_BUS_MAX_PAYLOAD];
+} mrtos_bus_frame_t;
+
+/* Transport link: the app provides the send primitive (UART/SPI/ESPNOW/
+ * socket) and feeds received bytes to mrtos_bus_rx_frame(). */
+typedef struct {
+    mrtos_err_t (*send)(const uint8_t *raw, size_t len, void *ctx);
+    void *ctx;
+} mrtos_bus_link_t;
+
+typedef void (*mrtos_bus_rx_fn)(const mrtos_bus_frame_t *frm, void *user);
+
+typedef struct mrtos_bus_node {
+    uint8_t      node_id;
+    const char  *name;                  /* optional peer label           */
+    uint32_t     last_seen;             /* tick of last frame from peer  */
+    bool         alive;                 /* set on first contact          */
+} mrtos_bus_node_t;
+
+typedef struct mrtos_bus {
+    uint8_t            node_id;         /* this device's id (0xFF resvd) */
+    mrtos_bus_link_t   link;
+    mrtos_bus_node_t   peers[MRTOS_BUS_MAX_NODES];
+    struct { mrtos_bus_rx_fn fn; void *user; uint8_t type; } subs[MRTOS_BUS_MAX_SUBS];
+    volatile uint32_t  tx_frames, rx_frames, rx_drops, crc_errors;
+    volatile uint8_t   seq;
+    bool               ready;
+} mrtos_bus_t;
+
+mrtos_err_t mrtos_bus_init(mrtos_bus_t *bus, uint8_t node_id,
+                           const mrtos_bus_link_t *link);
+mrtos_err_t mrtos_bus_subscribe(mrtos_bus_t *bus, uint8_t type,
+                                mrtos_bus_rx_fn fn, void *user);
+mrtos_err_t mrtos_bus_unsubscribe(mrtos_bus_t *bus, uint8_t type);
+mrtos_err_t mrtos_bus_send(mrtos_bus_t *bus, uint8_t dst, uint8_t type,
+                           const void *payload, uint8_t len);
+/* Feed a raw frame received from the link; validates CRC and dispatches
+ * to subscribers. Call from task context (not ISR) or defer via the
+ * work queue. */
+mrtos_err_t mrtos_bus_rx_frame(mrtos_bus_t *bus, const uint8_t *raw, size_t len);
+mrtos_bus_node_t *mrtos_bus_peer(mrtos_bus_t *bus, uint8_t node_id);
+uint32_t mrtos_bus_prune_peers(mrtos_bus_t *bus, uint32_t timeout_ticks);
+void mrtos_bus_dump(mrtos_bus_t *bus);
 
 #endif /* MICRO_RTOS_H */
