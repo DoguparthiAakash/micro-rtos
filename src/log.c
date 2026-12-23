@@ -8,7 +8,7 @@
  *
  * Design:
  *   - zero heap: the ring lives in a static buffer the app provides
- *   - one record = length-prefixed text line (max 127 bytes)
+ *   - one record = [len byte][level byte][text] in a 128 B slot
  *   - level filter drops low-severity records at record time
  *   - wraps around when full, counting dropped records
  *   - ISR-safe via kernel critical sections (no blocking)
@@ -20,7 +20,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-#define MRTOS_LOG_MAX_REC   128u    /* 1 length byte + up to 127 chars */
+#define MRTOS_LOG_MAX_REC   128u    /* 1 len byte + 1 level byte + text   */
+#define MRTOS_LOG_MAX_TEXT  (MRTOS_LOG_MAX_REC - 2u)
 #define MRTOS_LOG_TEMP_SZ   120u
 
 static struct {
@@ -57,14 +58,15 @@ void mrtos_log_set_level(mrtos_log_level_t lvl)
     log_state.level = (uint8_t)lvl;
 }
 
-static void log_append(const char *line, size_t len)
+static void log_append(const char *line, size_t len, uint8_t level)
 {
-    /* one record = 1 length byte + payload, MRTOS_LOG_MAX_REC slot */
+    /* one record = 1 len byte + 1 level byte + text, 128 B slot */
     uint8_t rec[MRTOS_LOG_MAX_REC];
-    if (len > MRTOS_LOG_MAX_REC - 1u)
-        len = MRTOS_LOG_MAX_REC - 1u;
+    if (len > MRTOS_LOG_MAX_TEXT)
+        len = MRTOS_LOG_MAX_TEXT;
     rec[0] = (uint8_t)len;
-    memcpy(rec + 1, line, len);
+    rec[1] = (uint8_t)level;
+    memcpy(rec + 2, line, len);
 
     uint32_t state = mrtos_enter_critical();
     if (log_state.count >= log_state.size / MRTOS_LOG_MAX_REC) {
@@ -97,7 +99,7 @@ void mrtos_log(mrtos_log_level_t lvl, const char *fmt, ...)
         return;
     if ((size_t)n >= sizeof(temp))
         n = (int)sizeof(temp) - 1;
-    log_append(temp, (size_t)n);
+    log_append(temp, (size_t)n, (uint8_t)lvl);
 }
 
 /* record with explicit tick stamp for post-mortem correlation */
@@ -107,22 +109,20 @@ void mrtos_log_ts(mrtos_log_level_t lvl, const char *fmt, ...)
         return;
 
     char temp[MRTOS_LOG_TEMP_SZ];
+    /* 9-byte tick stamp, e.g. "[ 12345] "; the value is clamped so the
+     * stamp is always exactly 9 chars (6 digits max, fixed width) */
+    unsigned long tk = (unsigned long)mrtos_tick_count();
+    if (tk > 999999ul) tk = 999999ul;
+    snprintf(temp, 10u, "[%6lu] ", tk);
     va_list ap;
     va_start(ap, fmt);
-    /* reserve 10 chars of head room for the "[t=NNNN] " stamp */
-    int n = vsnprintf(temp + 10, sizeof(temp) - 10, fmt, ap);
+    int n = vsnprintf(temp + 9, sizeof(temp) - 9, fmt, ap);
     va_end(ap);
     if (n <= 0)
         return;
-    if ((size_t)n >= sizeof(temp) - 10)
-        n = (int)sizeof(temp) - 11;
-    int p = snprintf(temp, 10u, "[%6lu] ",
-                     (unsigned long)mrtos_tick_count());
-    (void)p;
-    /* move the payload down to abut the 9-char stamp (temp[9] holds
-     * the NUL written by snprintf — overwrite it) */
-    memmove(temp + 9, temp + 10, (size_t)n);
-    log_append(temp, (size_t)(n + 9));
+    if ((size_t)n >= sizeof(temp) - 9)
+        n = (int)sizeof(temp) - 10;
+    log_append(temp, (size_t)(n + 9), (uint8_t)lvl);
 }
 
 uint32_t mrtos_log_count(void)   { return log_state.ready ? log_state.count  : 0; }
@@ -142,13 +142,14 @@ void mrtos_log_dump(void)
     while (n--) {
         const uint8_t *rec =
             log_state.ring + idx * MRTOS_LOG_MAX_REC;
-        /* copy out to keep the critical section short; print level tag
-         * is embedded by the caller via mrtos_log(), so just emit text */
+        /* copy out to keep the critical section short; rec[1] holds the
+         * severity recorded at write time */
         char line[MRTOS_LOG_MAX_REC];
-        memcpy(line, rec + 1, rec[0]);
+        memcpy(line, rec + 2, rec[0]);
         line[rec[0]] = '\0';
+        uint8_t lvl = rec[1] > 3u ? 3u : rec[1];
         mrtos_exit_critical(state);
-        mrtos_dbg_print("%s\n", line);
+        mrtos_dbg_print("%-3s %s\n", log_tag[lvl], line);
         state = mrtos_enter_critical();
         idx = (idx + 1u) % (log_state.size / MRTOS_LOG_MAX_REC);
     }

@@ -125,6 +125,19 @@ static void monitor_task(void *arg)
 {
     (void)arg;
     mrtos_task_delay_ms(400);
+
+    /* deferred ring logger: records are buffered (never blocking) and
+     * printed on demand — here, and after any fault via the hook */
+    static uint8_t logbuf[256];
+    mrtos_log_init(logbuf, sizeof(logbuf));
+    mrtos_log_ts(MRTOS_LOG_INFO, "monitor snapshot");
+    mrtos_log_ts(MRTOS_LOG_WARN, "ring wraps when full, oldest dropped");
+    mrtos_log(MRTOS_LOG_ERROR, "errors always recorded");
+    mrtos_log_dump();
+
+    /* ps-style task table: state, CPU share, stack watermarks */
+    mrtos_task_dump();
+
     mrtos_stats_t s;
     mrtos_get_stats(&s);
     printf("[mon   ] uptime=%lu ms ticks=%lu switches=%lu tasks=%lu idle=%lu\n",

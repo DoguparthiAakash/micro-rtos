@@ -33,6 +33,7 @@ typedef struct {
     pthread_cond_t cv;
     volatile bool dispatched;
     volatile bool parked;
+    volatile bool alive;        /* thread exited; stack no longer valid  */
 } slot_info_t;
 
 static slot_info_t g_slots[MRTOS_MAX_TASKS + 1];
@@ -91,6 +92,7 @@ void port_task_setup(mrtos_tcb_t *t, int slot, void (*entry)(void *), void *para
     si->t = t;
     si->dispatched = false;
     si->parked = false;
+    si->alive = true;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 256 * 1024);
@@ -131,6 +133,7 @@ void port_park(void)
     pthread_cond_signal(&g_sched_cv);
     if (si->t && si->t->state == MRTOS_TASK_TERMINATED) {
         /* exited task: release the CPU and retire this thread */
+        si->alive = false;
         pthread_mutex_unlock(&g_sw_lk);
         pthread_detach(pthread_self());
         pthread_exit(NULL);
@@ -177,6 +180,62 @@ void port_idle(void)
 {
     usleep(1000);
 }
+
+/* ---- stack guard override: report the real host pthread stack ----
+ * Tasks here run on 256 KB host stacks, not the TCB stack array, so the
+ * kernel's pattern-scan default would report a pristine stack. Instead
+ * scan the pthread stack from its low end: fresh mmap pages are zero, so
+ * the first non-zero byte marks the deepest write ever made — exactly a
+ * high-water mark (written bytes stay written after frames unwind).
+ * Overflow detection is left to the host guard pages, which trap a
+ * runaway stack the hard way. glibc-only: pthread_getattr_np. */
+#if defined(__GLIBC__)
+#include <limits.h>
+
+bool port_stack_query(mrtos_tcb_t *t, mrtos_stack_info_t *out)
+{
+    if (!t || !out) return false;
+
+    pthread_t th = 0;
+    bool found = false;
+    for (int i = 0; i <= MRTOS_MAX_TASKS; i++) {
+        if (g_slots[i].t == t && g_slots[i].alive) {
+            th = g_slots[i].th;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    pthread_attr_t attr;
+    if (pthread_getattr_np(th, &attr) != 0) return false;
+    void   *base = NULL;
+    size_t  size = 0;
+    size_t  guard = 4096;
+    pthread_attr_getstack(&attr, &base, &size);
+    pthread_attr_getguardsize(&attr, &guard);
+    pthread_attr_destroy(&attr);
+    if (!base || size == 0 || guard >= size / 2) return false;
+
+    /* guard pages sit at the low end of the mapping — skip them, then
+     * walk up through never-written (zero) bytes */
+    const uint8_t *lo = (const uint8_t *)base + guard;
+    const uint8_t *hi = (const uint8_t *)base + size;
+    const uint8_t *p  = lo;
+    while (p < hi && *p == 0) p++;
+
+    out->size       = size;
+    out->free       = (size_t)(p - lo);
+    out->overflowed = false;
+    return true;
+}
+#else
+bool port_stack_query(mrtos_tcb_t *t, mrtos_stack_info_t *out)
+{
+    (void)t; (void)out;
+    return false;               /* kernel falls back to the TCB scan    */
+}
+#endif
 
 /* ---- critical sections ---- */
 uint32_t mrtos_enter_critical(void)
