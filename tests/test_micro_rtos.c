@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "micro_rtos.h"
 
 static int g_fail;
@@ -241,6 +242,35 @@ static mrtos_err_t link_b_send(const uint8_t *raw, size_t len, void *ctx)
 }
 #endif
 
+/* --- fixed-block memory pool --- */
+static mrtos_pool_t tpool;
+static uint8_t poolbuf[128];            /* 12 B blocks -> 8 x 16 B blocks */
+
+/* --- deferred ring logger --- */
+static uint8_t logbuf[512];             /* 4 x 128 B record slots         */
+
+/* --- stack guard: deep recursion exercises the watermark --- */
+static volatile size_t g_deep_free, g_deep_total;
+static volatile int g_deep_over, g_deep_ok;
+static void deep_recurse(int depth)
+{
+    volatile char pad[256];             /* force real stack reservation   */
+    memset((void *)pad, depth, sizeof(pad));
+    if (depth > 0) {
+        deep_recurse(depth - 1);
+        return;
+    }
+    g_deep_total = mrtos_task_stack_size(mrtos_task_current());
+    g_deep_free  = mrtos_task_stack_free(mrtos_task_current());
+    g_deep_over  = mrtos_task_stack_overflowed(mrtos_task_current());
+    g_deep_ok = 1;
+}
+static void deep_task(void *arg)
+{
+    (void)arg;
+    deep_recurse(24);                   /* ~6 KB of frames                */
+}
+
 /* =================== runner =================== */
 static void runner_task(void *arg)
 {
@@ -258,7 +288,7 @@ static void runner_task(void *arg)
     mrtos_sem_t s;
     mrtos_sem_init(&s, 0);
     v = (mrtos_err_t)mrtos_sem_wait(&s, 80);
-    check(v == MRTOS_ERR_TIMEOUT, "sem_wait timeout");
+    check((mrtos_err_t)v == MRTOS_ERR_TIMEOUT, "sem_wait timeout");
 
     printf("--- event group ---\n");
     mrtos_event_init(&evt);
@@ -431,6 +461,85 @@ static void runner_task(void *arg)
     check(mrtos_bus_init(&b, 1, NULL) == MRTOS_ERR_NOT_INITIALIZED,
           "bus API disabled by default returns NOT_INITIALIZED");
 #endif
+
+    printf("--- fixed-block memory pool ---\n");
+    check(mrtos_pool_init(&tpool, poolbuf, sizeof(poolbuf), 12) == MRTOS_OK,
+          "pool init (12 B blocks, word-rounded)");
+    check(mrtos_pool_count(&tpool) == 8, "block count from buffer size");
+    void *blk[8];
+    int pallok = 1;
+    for (int i = 0; i < 8; i++) {
+        blk[i] = mrtos_pool_alloc(&tpool);
+        pallok &= (blk[i] != NULL);
+    }
+    check(pallok, "allocate all 8 blocks");
+    check(mrtos_pool_alloc(&tpool) == NULL, "exhausted pool returns NULL");
+    check(mrtos_pool_count(&tpool) == 0 && mrtos_pool_min_free(&tpool) == 0,
+          "count + worst-case pressure mark");
+    check(mrtos_pool_free(&tpool, blk[2]) == MRTOS_OK, "block freed");
+    check(mrtos_pool_free(&tpool, blk[2]) == MRTOS_ERR_INVALID_PARAM,
+          "double free rejected");
+    check(mrtos_pool_free(&tpool, poolbuf + 5) == MRTOS_ERR_INVALID_PARAM,
+          "foreign pointer rejected");
+    check(mrtos_pool_free(&tpool, (char *)blk[3] + 1) == MRTOS_ERR_INVALID_PARAM,
+          "misaligned pointer rejected");
+    void *rb = mrtos_pool_alloc(&tpool);
+    check(rb == blk[2] && mrtos_pool_count(&tpool) == 0,
+          "freed block reused (LIFO free list)");
+
+    printf("--- deferred ring logger ---\n");
+    check(mrtos_log_init(logbuf, sizeof(logbuf)) == MRTOS_OK,
+          "logger init (512 B ring = 4 records)");
+    mrtos_log_set_level(MRTOS_LOG_WARN);
+    mrtos_log(MRTOS_LOG_DEBUG, "filtered out");
+    check(mrtos_log_total() == 0, "level filter drops low-severity records");
+    mrtos_log_ts(MRTOS_LOG_ERROR, "boot fail %d", 7);
+    check(mrtos_log_count() == 1, "tick-stamped record stored");
+    for (int i = 0; i < 6; i++)
+        mrtos_log(MRTOS_LOG_WARN, "flood %d", i);
+    check(mrtos_log_total() == 7, "records counted");
+    check(mrtos_log_count() == 4 && mrtos_log_dropped() == 3,
+          "full ring wraps, oldest records dropped");
+    mrtos_log_dump();                   /* visual: tags + tick stamps   */
+
+    printf("--- stack guard + per-task accounting ---\n");
+    check(mrtos_task_stack_free(NULL) == 0, "NULL task handled");
+    size_t tot = mrtos_task_stack_size(mrtos_task_current());
+    size_t fre = mrtos_task_stack_free(mrtos_task_current());
+    check(tot > 0 && fre > 0 && fre <= tot, "stack watermark reported");
+    check(!mrtos_task_stack_overflowed(mrtos_task_current()), "canary intact");
+
+    /* Burn ~120 ms of CPU, then park: runtime ticks are charged when a
+     * task parks (pending tick count at park time), and on the 100 Hz
+     * TINY profile a shorter burst would round down to zero ticks. */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec
+                        + 120000000ull;
+    volatile unsigned sink = 0;
+    do {
+        for (unsigned i = 0; i < 1000u; i++) sink += i;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    } while ((uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec < deadline);
+    (void)sink;
+
+    g_deep_ok = 0;
+    mrtos_task_create(&tA, "deep", deep_task, NULL, 2);
+    /* bounded wait for the deep task on any profile (the tick backlog
+     * from the CPU burn above can swallow a fixed delay on 100 Hz) */
+    for (int i = 0; i < 40 && !g_deep_ok; i++)
+        mrtos_task_delay_ms(25);
+    check(g_deep_ok == 1, "deep recursion task ran");
+    check(mrtos_task_runtime_ticks(mrtos_task_current()) > 0,
+          "runtime ticks charged to the running task");
+#if defined(__GLIBC__)
+    check(g_deep_free > 0 && g_deep_free < g_deep_total - 4096,
+          "watermark tracks real (host) stack usage");
+#else
+    check(g_deep_free > 0, "watermark reported");
+#endif
+    check(g_deep_over == 0, "no overflow under deep recursion");
+    mrtos_task_dump();                  /* visual: ps-style table       */
 
     /* ---- report ---- */
     printf("=====================\n");
