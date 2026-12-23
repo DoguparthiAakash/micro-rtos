@@ -102,6 +102,27 @@
     ((uint32_t)((((uint64_t)(ms)) * (MRTOS_TICK_RATE_HZ) + 999u) / 1000u))
 
 /* ------------------------------------------------------------------ */
+/* Power management (tickless idle)                                    */
+/* ------------------------------------------------------------------ */
+/* When the application selects a low-power mode via mrtos_power_set_mode(),
+ * the idle task stops the tick source and sleeps until the next timed
+ * wake-up (delayed task, blocking timeout or software timer), crediting
+ * the slept ticks on wake. RUN (default) keeps the periodic tick with no
+ * behavior change. Bounds are overridable with -D. */
+#ifndef MRTOS_ENABLE_TICKLESS
+#define MRTOS_ENABLE_TICKLESS 1
+#endif
+#ifndef MRTOS_TICKLESS_MAX_SLEEP
+#define MRTOS_TICKLESS_MAX_SLEEP 1000u  /* cap per tickless window (ticks) */
+#endif
+#ifndef MRTOS_TICKLESS_MIN_SLEEP
+#define MRTOS_TICKLESS_MIN_SLEEP 3u     /* skip windows below this size    */
+#endif
+#ifndef MRTOS_TICKLESS_LIGHT_MAX
+#define MRTOS_TICKLESS_LIGHT_MAX 4u     /* LIGHT mode window cap (ticks)   */
+#endif
+
+/* ------------------------------------------------------------------ */
 /* Compiler optimization hints (no-ops on compilers without builtins)  */
 /* ------------------------------------------------------------------ */
 #if defined(__GNUC__) || defined(__clang__)
@@ -171,6 +192,11 @@ MRTOS_STATIC_ASSERT((MRTOS_HEAP_SIZE) >= 256,
                     "heap size should be at least 256 bytes");
 MRTOS_STATIC_ASSERT((MRTOS_TRY_DEPTH) >= 1 && (MRTOS_TRY_DEPTH) <= 16,
                     "try/catch nesting depth out of range");
+MRTOS_STATIC_ASSERT((MRTOS_TICKLESS_MAX_SLEEP) >= (MRTOS_TICKLESS_MIN_SLEEP) &&
+                    (MRTOS_TICKLESS_MIN_SLEEP) >= 1,
+                    "tickless sleep window bounds are inverted");
+MRTOS_STATIC_ASSERT((MRTOS_TICKLESS_LIGHT_MAX) >= (MRTOS_TICKLESS_MIN_SLEEP),
+                    "LIGHT window must allow at least one minimum sleep");
 MRTOS_STATIC_ASSERT((MRTOS_MAX_SERVICES) >= 1 && (MRTOS_MAX_SERVICES) <= 32,
                     "service count out of range");
 
