@@ -35,6 +35,22 @@ void port_tick_stop(void);
 /* Idle: save power / let the port breathe between ticks. */
 void port_idle(void);
 
+/* ---- Stack guard (optional override) ----
+ * The kernel fills every task stack with MRTOS_STACK_FILL_WORD at creation
+ * and parks MRTOS_STACK_CANARY_WORD at the bottom word. The weak default
+ * (kernel.c) measures untouched pattern words + canary on the TCB stack —
+ * this is what the Cortex-M/ESP32/RISC-V/AVR reference ports use.
+ * Ports whose tasks run on other stack storage (the POSIX simulator runs
+ * tasks on host pthread stacks) override it to report the real stack.
+ * Return false to make the kernel fall back to the TCB-stack scan. */
+typedef struct {
+    size_t size;            /* total stack bytes for this task          */
+    size_t free;            /* high-water free bytes (never touched)    */
+    bool   overflowed;      /* guard word clobbered / overflow seen     */
+} mrtos_stack_info_t;
+
+bool port_stack_query(mrtos_tcb_t *t, mrtos_stack_info_t *out);
+
 /* Implemented by the kernel, used by the port: */
 void mrtos__tick_pending_inc(void);
 void mrtos__scheduler_loop(void) __attribute__((noreturn));

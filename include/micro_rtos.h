@@ -17,7 +17,7 @@
 #include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
-#define MRTOS_VERSION_MINOR 0
+#define MRTOS_VERSION_MINOR 1
 #define MRTOS_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -105,6 +105,7 @@ typedef struct mrtos_tcb {
 
     /* statistics                                                     */
     uint32_t switches;                      /* times this task was dispatched*/
+    uint32_t runtime_ticks;                 /* ticks spent holding the CPU   */
     struct mrtos_tcb *next;                 /* wait-list / ready-list link   */
 } mrtos_tcb_t;
 
@@ -211,6 +212,20 @@ mrtos_tcb_t *mrtos_task_current(void);
 mrtos_prio_t mrtos_task_priority(mrtos_tcb_t *task);
 uint32_t mrtos_tick_count(void);
 uint32_t mrtos_uptime_ms(void);
+
+/* Stack guard: every task stack is filled with MRTOS_STACK_FILL_WORD at
+ * creation and carries MRTOS_STACK_CANARY_WORD as the bottom overflow
+ * sentinel. The watermark counts never-touched bytes; the canary flags a
+ * stack that grew past its end. On the POSIX simulator the port reports
+ * the real host-stack usage; on reference ports the TCB stack is measured. */
+#define MRTOS_STACK_FILL_WORD    0xA5A5A5A5u   /* untouched stack memory       */
+#define MRTOS_STACK_CANARY_WORD  0xC0DECAFEu   /* bottom overflow sentinel     */
+
+size_t   mrtos_task_stack_size(mrtos_tcb_t *task);       /* total stack bytes       */
+size_t   mrtos_task_stack_free(mrtos_tcb_t *task);       /* high-water free bytes   */
+bool     mrtos_task_stack_overflowed(mrtos_tcb_t *task); /* canary clobbered?       */
+uint32_t mrtos_task_runtime_ticks(mrtos_tcb_t *task);    /* CPU time held (ticks)   */
+void     mrtos_task_dump(void);                          /* ps-style task report    */
 
 /* Direct-to-task notifications */
 mrtos_err_t mrtos_notify(mrtos_tcb_t *task, uint32_t value);

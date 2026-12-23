@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <string.h>
+#include <stdio.h>
 #include "micro_rtos.h"
 #include "port/port.h"
 
@@ -243,13 +244,15 @@ void mrtos__scheduler_loop(void)
         g_switches++;
         mrtos_hook_dispatch(t);
         port_dispatch(t);
-        /* If the tick handler preempted the task mid-run it landed back
-         * here with state still RUNNING: re-queue it (round-robin). */
+        /* Per-task CPU accounting: the ticks that fired while this task
+         * held the CPU are still pending (the loop processes them at its
+         * top), so charge them to the task as it parks. */
+        cs = mrtos_enter_critical();
+        t->runtime_ticks += g_pending_ticks;
         if (t->state == MRTOS_TASK_RUNNING) {
-            cs = mrtos_enter_critical();
-            ready_push(t);
-            mrtos_exit_critical(cs);
+            ready_push(t);                  /* round-robin requeue        */
         }
+        mrtos_exit_critical(cs);
         g_current = NULL;
     }
 }
@@ -317,6 +320,14 @@ mrtos_err_t mrtos_task_create(mrtos_tcb_t *task, const char *name,
     task->base_priority = priority;
     task->state = MRTOS_TASK_READY;
 
+    /* stack guard: fill with pattern + bottom canary BEFORE the port
+     * writes its initial context, so reference ports (Cortex-M etc.
+     * place the startup frame at the top of the stack) keep their frame
+     * and every untouched word below stays patterned for the watermark. */
+    for (size_t i = 0; i < MRTOS_STACK_WORDS; i++)
+        task->stack[i] = MRTOS_STACK_FILL_WORD;
+    task->stack[0] = MRTOS_STACK_CANARY_WORD;
+
     port_task_setup(task, slot, entry, param);
 
     cs = mrtos_enter_critical();
@@ -333,6 +344,9 @@ void mrtos_start(void)
     g_idle_task.priority = MRTOS_PRIO_IDLE;
     g_idle_task.state = MRTOS_TASK_READY;
     g_idle_task.ctx = NULL;
+    for (size_t i = 0; i < MRTOS_STACK_WORDS; i++)       /* stack guard    */
+        g_idle_task.stack[i] = MRTOS_STACK_FILL_WORD;
+    g_idle_task.stack[0] = MRTOS_STACK_CANARY_WORD;
     port_task_setup(&g_idle_task, MRTOS_SLOT_IDLE, idle_task, NULL);
 
     uint32_t cs = mrtos_enter_critical();
@@ -501,6 +515,101 @@ void mrtos_get_stats(mrtos_stats_t *out)
     out->jitter_events = g_jitter_events;
 #endif
     mrtos_exit_critical(cs);
+}
+
+/* ------------------------------------------------------------------ */
+/* Stack guard: pattern-filled stacks + bottom canary                  */
+/* ------------------------------------------------------------------ */
+/* Weak default: measure the TCB stack (used by the Cortex-M/ESP32/
+ * RISC-V/AVR reference ports where the task runs on its own stack
+ * array). Ports with other stack storage override port_stack_query()
+ * (see port.h) — the POSIX simulator reports its host pthread stacks. */
+__attribute__((weak))
+bool port_stack_query(mrtos_tcb_t *t, mrtos_stack_info_t *out)
+{
+    if (!t || !out) return false;
+    out->size = MRTOS_STACK_WORDS * sizeof(uint32_t);
+    size_t free_words = 0;
+    for (size_t i = 1; i < MRTOS_STACK_WORDS; i++) {
+        if (t->stack[i] != MRTOS_STACK_FILL_WORD) break;
+        free_words++;
+    }
+    out->free       = free_words * sizeof(uint32_t);
+    out->overflowed = (t->stack[0] != MRTOS_STACK_CANARY_WORD);
+    return true;
+}
+
+size_t mrtos_task_stack_size(mrtos_tcb_t *task)
+{
+    mrtos_stack_info_t si;
+    if (!port_stack_query(task, &si))
+        return task ? MRTOS_STACK_WORDS * sizeof(uint32_t) : 0;
+    return si.size;
+}
+
+size_t mrtos_task_stack_free(mrtos_tcb_t *task)
+{
+    mrtos_stack_info_t si;
+    if (!port_stack_query(task, &si))
+        return task ? MRTOS_STACK_WORDS * sizeof(uint32_t) : 0;
+    return si.free;
+}
+
+bool mrtos_task_stack_overflowed(mrtos_tcb_t *task)
+{
+    mrtos_stack_info_t si;
+    if (!port_stack_query(task, &si)) return false;
+    return si.overflowed;
+}
+
+uint32_t mrtos_task_runtime_ticks(mrtos_tcb_t *task)
+{
+    return task ? task->runtime_ticks : 0;
+}
+
+/* ps-style report over every live task (plus the idle task): name,
+ * state, priority, switches, share of CPU time held, stack watermark. */
+void mrtos_task_dump(void)
+{
+    static const char *const st_name[] = {
+        "READY", "RUN", "BLOCKED", "SUSPEND", "DEAD"
+    };
+    mrtos_dbg_print("task dump @ tick %lu\n", (unsigned long)mrtos_tick_count());
+    mrtos_dbg_print("%-11s %-8s %2s %8s %5s %-13s %s\n",
+                    "name", "state", "p", "switch", "cpu%", "stack used/total",
+                    "note");
+
+    mrtos_tcb_t *list[MRTOS_MAX_TASKS + 1];
+    uint32_t n = 0;
+    uint32_t cs = mrtos_enter_critical();       /* snapshot under lock      */
+    for (int i = 0; i < MRTOS_MAX_TASKS; i++)
+        if (g_pool[i]) list[n++] = g_pool[i];
+    mrtos_exit_critical(cs);
+    list[n++] = &g_idle_task;
+
+    uint32_t now = mrtos_tick_count();
+    for (uint32_t i = 0; i < n; i++) {
+        mrtos_tcb_t *t = list[i];
+        mrtos_stack_info_t si;
+        char stack_str[28];
+        const char *note = "";
+        if (port_stack_query(t, &si)) {
+            snprintf(stack_str, sizeof(stack_str), "%zu/%zu B",
+                     si.size - si.free, si.size);
+            note = si.overflowed ? "OVERFLOW?" : "";
+        } else {
+            snprintf(stack_str, sizeof(stack_str), "n/a");
+            note = "no stack query";
+        }
+        uint32_t pct = now ? (uint32_t)(((uint64_t)t->runtime_ticks * 100u +
+                                         now / 2u) / now) : 0u;
+        int st = (int)t->state;
+        if (st < 0 || st > 4) st = 4;
+        mrtos_dbg_print("%-11s %-8s %2u %8lu %4u%% %-13s %s\n",
+                        t->name, st_name[st], (unsigned)t->priority,
+                        (unsigned long)t->switches, (unsigned)pct,
+                        stack_str, note);
+    }
 }
 
 /* Compile-time build/hardware configuration report. */
