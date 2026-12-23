@@ -335,6 +335,59 @@ void        mrtos_mem_dump(void);           /* human-readable memory report    *
 void mrtos_dbg_print(const char *fmt, ...) __attribute__((format(printf,1,2)));
 
 /* ------------------------------------------------------------------ */
+/* Fixed-block memory pool — deterministic O(1) allocation             */
+/* ------------------------------------------------------------------ */
+/* Allocates fixed-size blocks from a caller-owned static buffer in O(1).
+ * The free list is intrusive (zero RAM overhead beyond the buffer) and
+ * mrtos_pool_free() validates ownership: foreign pointers, misaligned
+ * addresses and double-frees are rejected. ISR-safe via kernel critical
+ * sections; min_free exposes the worst-case pool pressure. Ideal for
+ * fixed-size ISR messages, packet buffers and driver buffers. */
+typedef struct {
+    uint8_t *base;                  /* first block                        */
+    size_t   block_size;            /* rounded up to word alignment       */
+    uint32_t block_count;
+    uint32_t free_count;
+    uint32_t min_free;              /* high-water pressure mark           */
+    void    *free_head;             /* intrusive free list                */
+    bool     ready;
+} mrtos_pool_t;
+
+mrtos_err_t mrtos_pool_init(mrtos_pool_t *p, void *buf,
+                            size_t buf_size, size_t block_size);
+void       *mrtos_pool_alloc(mrtos_pool_t *p);          /* NULL when empty  */
+mrtos_err_t mrtos_pool_free(mrtos_pool_t *p, void *blk);
+size_t      mrtos_pool_count(const mrtos_pool_t *p);    /* free blocks      */
+uint32_t    mrtos_pool_min_free(const mrtos_pool_t *p); /* worst-case free  */
+
+/* ------------------------------------------------------------------ */
+/* Deferred ring logger — crash-safe, never blocks the critical path   */
+/* ------------------------------------------------------------------ */
+/* Records are formatted into a caller-owned static ring buffer and
+ * printed only by mrtos_log_dump() (on fault or on demand), so logging
+ * never stalls a UART in the hot path. Level filter drops low-severity
+ * records at record time; a full ring wraps and counts dropped records.
+ * Records carry a tick stamp (mrtos_log_ts) for post-mortem timing.
+ * ISR-safe, zero heap. */
+typedef enum {
+    MRTOS_LOG_DEBUG = 0,
+    MRTOS_LOG_INFO  = 1,
+    MRTOS_LOG_WARN  = 2,
+    MRTOS_LOG_ERROR = 3
+} mrtos_log_level_t;
+
+mrtos_err_t mrtos_log_init(void *buf, size_t size);   /* size >= 128 B    */
+void        mrtos_log_set_level(mrtos_log_level_t lvl);
+void        mrtos_log(mrtos_log_level_t lvl, const char *fmt, ...)
+            __attribute__((format(printf, 2, 3)));
+void        mrtos_log_ts(mrtos_log_level_t lvl, const char *fmt, ...)
+            __attribute__((format(printf, 2, 3)));    /* tick-stamped     */
+uint32_t    mrtos_log_count(void);      /* records currently stored        */
+uint32_t    mrtos_log_dropped(void);    /* records lost on wrap            */
+uint32_t    mrtos_log_total(void);      /* records ever written            */
+void        mrtos_log_dump(void);       /* print the ring, oldest first    */
+
+/* ------------------------------------------------------------------ */
 /* Service manager — efficient lifecycle management for task services  */
 /* ------------------------------------------------------------------ */
 /* A "service" is a named long-running task with a health contract: the
