@@ -41,6 +41,15 @@ memory (zero heap, zero dynamic allocation).
 - **Memory dumper & leak detection**: static heap with boundary-tag blocks,
   `mrtos_mem_alloc/free/calloc`, automatic coalescing + `mrtos_mem_defrag()`,
   `mrtos_mem_dump()` pool map, leak/peak/failed-alloc accounting — new
+- **Fixed-block memory pool**: deterministic O(1) allocation from a caller-owned
+  static buffer, intrusive free list (zero RAM overhead), ownership-checked
+  free (foreign/misaligned/double-frees rejected), pressure high-water mark — new
+- **Deferred ring logger**: crash-safe, never blocks the critical path; records
+  are buffered in a static ring and printed only on `mrtos_log_dump()`; level
+  filter, tick-stamped records, wrap/drop accounting — new
+- **Stack guard & per-task accounting**: every stack pattern-filled with a
+  bottom overflow canary, `mrtos_task_stack_free()` high-water mark, overflow
+  flag, per-task runtime ticks, `mrtos_task_dump()` ps-style task report — new
 - **Service manager**: named services with lifecycle states, heartbeat
   watchdog, automatic restart policy, registry dump — zero heap usage — new
 - **Inter-device communication bus** (ESP-NOW-style): CRC-protected frames,
@@ -65,7 +74,8 @@ in `include/mrtos_config.h`.
 
 Port contract (see `src/port/port.h`): context setup/dispatch/park, tick
 source, critical sections, idle. A custom board only needs to implement
-these six functions.
+these six functions — plus, optionally, `port_stack_query()` for the stack
+guard when tasks do not run on their TCB stack.
 
 ## Compile-time hardware optimization
 
@@ -125,6 +135,94 @@ explicit `LEAKS DETECTED` / `no leaks` verdict via `mrtos_mem_leak_count()`.
 Output goes through the weak `mrtos_dbg_print()` — override it to route
 to UART/RTT on bare metal. Pool size is `MRTOS_HEAP_SIZE` (4 KB STD /
 1 KB TINY by default; override with `-D`).
+
+## Fixed-block memory pool
+
+`src/pool.c` adds deterministic O(1) allocation of *fixed-size* blocks from
+a caller-owned static buffer — the right tool for ISR message slots, packet
+buffers and driver buffers where the general heap is too slow or
+non-deterministic:
+
+```c
+static mrtos_pool_t      pool;
+static uint8_t           poolbuf[8 * 32];    /* 8 blocks of 32 bytes      */
+
+mrtos_pool_init(&pool, poolbuf, sizeof(poolbuf), 32);
+msg_t *m = mrtos_pool_alloc(&pool);          /* NULL when exhausted       */
+mrtos_pool_free(&pool, m);                   /* ownership-checked         */
+
+if (mrtos_pool_min_free(&pool) == 0)         /* worst-case pressure seen  */
+    resize_pool();                           /* your call                 */
+```
+
+The free list is intrusive (the first word of each free block stores the
+next pointer), so a pool costs zero RAM beyond the buffer itself.
+`mrtos_pool_free()` validates ownership — foreign pointers, misaligned
+addresses and double-frees are rejected with `MRTOS_ERR_INVALID_PARAM` —
+and allocation/free are ISR-safe via kernel critical sections.
+`mrtos_pool_min_free()` reports the worst-case pressure high-water mark so
+you can size pools from evidence, not guesses.
+
+## Deferred ring logger
+
+`src/log.c` records diagnostics without ever blocking the critical path:
+lines are formatted into a caller-owned static ring and printed only when
+`mrtos_log_dump()` is called — typically after a fault or on demand, so a
+slow UART never stalls a hot path:
+
+```c
+static uint8_t logbuf[512];                  /* 4 records x 128 B         */
+
+mrtos_log_init(logbuf, sizeof(logbuf));
+mrtos_log_set_level(MRTOS_LOG_INFO);         /* drop DEBUG at record time */
+mrtos_log_ts(MRTOS_LOG_INFO, "sensor %u = %d mV", id, mv);   /* stamped  */
+mrtos_log(MRTOS_LOG_ERROR, "crc fail on frame %u", seq);
+
+mrtos_log_dump();                            /* print ring, oldest first  */
+```
+
+Records carry a severity tag (DBG/INF/WRN/ERR) and, with `mrtos_log_ts`, a
+tick stamp for post-mortem timing correlation. A full ring wraps around and
+counts the dropped records (`mrtos_log_dropped()`, `mrtos_log_total()`), so
+the dump always shows the *most recent* history. ISR-safe via kernel
+critical sections, zero heap.
+
+## Stack guard & per-task accounting
+
+Every task stack is filled with `MRTOS_STACK_FILL_WORD` at creation and
+carries a `MRTOS_STACK_CANARY_WORD` sentinel at its bottom. The watermark
+counts never-touched bytes — the classic high-water answer to "how big
+must my stacks really be?" — and the canary flags a stack that grew past
+its end:
+
+```c
+printf("free: %zu of %zu B\n",
+       mrtos_task_stack_free(task), mrtos_task_stack_size(task));
+if (mrtos_task_stack_overflowed(task)) panic();
+
+/* per-task CPU accounting (ticks held while dispatched): */
+uint32_t ran = mrtos_task_runtime_ticks(task);
+
+/* ps-style report over all live tasks + idle: */
+mrtos_task_dump();
+```
+
+`mrtos_task_dump()` prints name, state, priority, context switches, CPU
+share and the stack watermark for every live task, e.g.:
+
+```
+task dump @ tick 400
+name        state     p   switch  cpu% stack used/total note
+mon         RUN       5        2    0% 12296/262144 B
+idle        READY     7      393  100% 10360/262144 B
+```
+
+Stack measurement is port-aware: the reference ports (Cortex-M, ESP32,
+RISC-V, AVR) measure the task's own TCB stack via the pattern + canary;
+the POSIX simulator overrides the `port_stack_query()` hook to report the
+real host-stack usage of each task's pthread (high-water mark, since
+written bytes stay written). A port may return false to fall back to the
+TCB-stack scan.
 
 ## Service manager
 
@@ -201,7 +299,7 @@ device unless you ask for it.
 ## Build and run
 
 ```sh
-make test      # build + run automated test suite (35 checks)
+make test      # build + run automated test suite (50 checks)
 make demo      # build + run the feature demo
 make tiny      # build the whole suite with the TINY profile
 make size      # size-optimized build (-Os, dead-code stripped)
@@ -236,15 +334,18 @@ int main(void) {
 ```
 include/micro_rtos.h      public API (single header)
 include/mrtos_config.h    HW profiles, optimization knobs, static assertions
-src/kernel.c              scheduler, tasks, delays, notifications, hooks
+src/kernel.c              scheduler, tasks, delays, notifications, hooks,
+                          stack guard, per-task accounting, task dump
 src/sync.c                mutex (PI), semaphore, event group, cond var
 src/queue.c               message queue, stream buffer, work queue
 src/timer.c               software timers
 src/fault.c               try/catch fault handling (static frame pool)
 src/memtrack.c            static heap, memory dumper, leak detection
+src/pool.c                fixed-block memory pool (deterministic O(1))
+src/log.c                 deferred ring logger (crash-safe diagnostics)
 src/service.c             service manager: lifecycle, heartbeat, restart
 src/netbus.c              inter-device bus (opt-in, off by default)
-src/port/port.h           port contract
+src/port/port.h           port contract (+ optional stack query hook)
 src/port/port_posix.c     POSIX simulator port (tested)
 src/port/port_cortex_m.c  Cortex-M port (reference)
 src/port/port_esp32.c     ESP32/S3 port (reference, IDF mapping)
