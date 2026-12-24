@@ -6,8 +6,8 @@ Derived from [TinyOS](https://github.com/cmc-labo/tinyos-rtos) (MIT) and shrunk
 to the core kernel — then extended with capabilities the original did not have
 as part of its core: direct-to-task notifications, a deferred work queue, a
 byte stream buffer, runtime hooks, scalable kernel profiles, fully static
-memory (zero heap, zero dynamic allocation), tickless low-power idle and a
-heap integrity checker.
+memory (zero heap, zero dynamic allocation), tickless low-power idle, a heap
+integrity checker, watchdog channels and an execution trace recorder.
 
 ## Design goals
 
@@ -17,8 +17,8 @@ heap integrity checker.
 | Deterministic scheduling | Fixed-priority preemptive, round-robin within priority |
 | Cheap/obsolete/DIY hardware | Kernel profile builds (TINY = 4 tasks / 384 B stacks), small HAL surface |
 | Power efficiency | Tickless idle (RUN/LIGHT/DEEP), idle hook + port idle (WFI on Cortex-M, usleep on POSIX) |
-| Diagnostics | Task/system statistics, runtime hooks for tracing, heap integrity checker |
-| Testability | Automated test suite on the POSIX simulator |
+| Diagnostics | Task/system statistics, runtime hooks, execution trace recorder, heap integrity checker |
+| Testability | Automated test suite on the POSIX simulator, microbenchmarks for primitive costs |
 
 ## Features
 
@@ -55,6 +55,12 @@ heap integrity checker.
   coalescing + accounting cross-checks, catches payload overruns — new
 - **CRC utilities** (`mrtos_crc8()` / `mrtos_crc16()`): zero-table checksums for
   payloads and frames, same CRC-8 the bus uses — new
+- **Watchdog channels** (`mrtos_wdt_*`): named deadline contracts with ISR-safe
+  kicks, health scan, expiry callbacks, one-shot latching — new
+- **Execution trace recorder** (opt-in `-DMRTOS_ENABLE_TRACE=1`): scheduler
+  flight recorder (create/dispatch/block/wake/timeout/exit) in a static ring — new
+- **Microbenchmark suite** (`make bench`): context-switch latency, semaphore
+  round-trip, queue/mutex/stream costs — new
 - **Stack guard & per-task accounting**: every stack pattern-filled with a
   bottom overflow canary, `mrtos_task_stack_free()` high-water mark, overflow
   flag, per-task runtime ticks, `mrtos_task_dump()` ps-style task report — new
@@ -219,6 +225,75 @@ counts the dropped records (`mrtos_log_dropped()`, `mrtos_log_total()`), so
 the dump always shows the *most recent* history. ISR-safe via kernel
 critical sections, zero heap.
 
+## Execution trace recorder (opt-in, OFF by default)
+
+`src/trace.c` is the kernel's flight recorder: every scheduler event — task
+create, dispatch, block, wake, timeout and exit — is stamped with the tick
+and buffered in a static ring. After a fault (or on demand) the ring answers
+"what exactly was the kernel doing right before this?":
+
+```sh
+make trace                    # build + run the test suite with tracing on
+# or: make test TRACE=1, or add -DMRTOS_ENABLE_TRACE=1 to your build
+```
+
+```c
+mrtos_trace_dump();           /* oldest first, with tick deltas:      */
+```
+
+```
+trace: 40 record(s) (ring 128, dropped 0)
+seq    tick    delta  event     task
+28     2649    2      WAKE      tracer
+29     2649    0      DISPATCH  tracer
+30     2663    14     BLOCK     beater
+31     2665    2      TIMEOUT   runner
+```
+
+A full ring overwrites the oldest records and counts the drops
+(`mrtos_trace_dropped()`), so the dump always shows the most recent history.
+Records are written under the kernel critical section (task, scheduler and
+ISR contexts are all safe). **The feature compiles to zero code and zero RAM
+unless the build flag is set** — the trace points become `((void)0)` and
+`src/trace.c` only keeps stubs so applications still link.
+
+## Watchdog channels
+
+A watchdog channel is a named deadline contract for anything that must make
+progress — a task, an ISR-driven driver, a sensor poll. The owner kicks the
+channel periodically; a health scan detects any channel that missed its
+window, fires its expiry callback, re-arms it and keeps the expiry count:
+
+```c
+static mrtos_wdt_t  wdt_sensors;
+static mrtos_wdt_t  wdt_hw;
+
+/* expiry callback: restart the producer / feed the hardware watchdog */
+static void sensors_stalled(mrtos_wdt_t *w, void *arg) { reset_sensor(); }
+
+mrtos_wdt_register(&wdt_sensors, "sensors", MRTOS_MS_TO_TICKS(150),
+                   MRTOS_WDT_F_RESET, sensors_stalled, NULL);
+mrtos_wdt_register(&wdt_hw, "hwfeed", MRTOS_MS_TO_TICKS(200), 0, NULL, NULL);
+
+/* from tasks, ISRs or timer callbacks — critical-section guarded: */
+mrtos_wdt_kick(&wdt_sensors);
+
+/* periodic health scan (monitor task or tick hook): */
+if (mrtos_wdt_check()) /* n channels expired this scan */;
+
+mrtos_wdt_remaining(&wdt_hw);    /* ticks left before expiry           */
+mrtos_wdt_dump();                /* channel table: window, kick, left, */
+                                 /* expiries, flags                    */
+```
+
+`MRTOS_WDT_F_ONESHOT` latches the channel after its first expiry — a fault
+stays visible until something re-registers it. Kicks are safe from any
+context that can enter the kernel critical section (including ISRs and
+scheduler-context timer callbacks); tick arithmetic is wrap-safe. Channels
+guard code paths *without* a TCB — the complement to the service manager,
+which manages tasks. Zero heap: the caller owns the static `mrtos_wdt_t`,
+and the registry holds up to `MRTOS_WDT_CHANNELS` (4 TINY / 8 STD) channels.
+
 ## Stack guard & per-task accounting
 
 Every task stack is filled with `MRTOS_STACK_FILL_WORD` at creation and
@@ -373,13 +448,36 @@ device unless you ask for it.
 ## Build and run
 
 ```sh
-make test      # build + run automated test suite (70 checks)
+make test      # build + run automated test suite (91 checks)
 make demo      # build + run the feature demo
+make bench     # build + run the microbenchmark suite
 make tiny      # build the whole suite with the TINY profile
 make size      # size-optimized build (-Os, dead-code stripped)
 make net       # test suite with the inter-device bus enabled (opt-in)
+make trace     # test suite with the execution trace recorder (opt-in)
 make clean
 ```
+
+## Microbenchmarks
+
+`make bench` builds and runs `examples/bench.c`, which measures the cost of
+the scheduler and IPC primitives on the simulator:
+
+```
+operation                                        cost
+context switch (notify round-trip)            9562 ns/sw
+semaphore post+wait round-trip               17940 ns/trip
+queue send+recv (4 B item)                    2326 ns/item
+mutex lock+unlock (uncontended)                 42 ns/op
+stream write+read (128 B chunks)             34915 ns/KiB
+```
+
+Ping-pong benchmarks hand the CPU back and forth through the primitive under
+test (one park + one dispatch per switch); throughput benchmarks time the
+producer-side loop of a producer/consumer pair. Figures are host-relative —
+use them to compare primitives against each other and to catch regressions,
+not as absolute hardware numbers. On a real port the same structure applies
+with cycle-counter timing.
 
 ## Example
 
@@ -424,6 +522,8 @@ src/service.c             service manager: lifecycle, heartbeat, restart
 src/netbus.c              inter-device bus (opt-in, off by default)
 src/power.c               power manager: tickless idle, RUN/LIGHT/DEEP modes
 src/crc.c                 CRC-8 / CRC-16 checksum utilities
+src/trace.c               execution trace recorder (opt-in flight recorder)
+src/watchdog.c            watchdog channels: deadline monitor, expiry cb
 src/port/port.h           port contract (+ optional stack query hook)
 src/port/port_posix.c     POSIX simulator port (tested)
 src/port/port_cortex_m.c  Cortex-M port (reference)
@@ -432,6 +532,7 @@ src/port/port_riscv.c     RISC-V RV32 port (reference)
 src/port/port_avr.c       AVR port (reference)
 tests/test_micro_rtos.c   automated test suite
 examples/demo.c           feature demo
+examples/bench.c          microbenchmark suite (make bench)
 ```
 
 ## License
