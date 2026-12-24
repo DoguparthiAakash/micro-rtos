@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "micro_rtos.h"
 #include "port/port.h"
+#include "trace.h"
 
 /* ------------------------------------------------------------------ */
 /* Internal state (all static — no heap)                               */
@@ -33,6 +34,9 @@ static volatile uint32_t g_jitter_events;
 
 void mrtos__scheduler_loop(void);
 void mrtos__fault_task_exit(void);
+uint32_t mrtos__next_deadline(void);        /* tickless idle: kernel side  */
+void     mrtos__tick_advance(uint32_t n);   /* tickless idle: credit ticks */
+void     mrtos__power_idle(void);           /* weak; strong in power.c     */
 
 /* ------------------------------------------------------------------ */
 /* Ready / wait / delay list helpers                                   */
@@ -151,6 +155,7 @@ mrtos_err_t mrtos__block_current(mrtos_tcb_t **wait_list, uint32_t timeout)
     t->state = MRTOS_TASK_BLOCKED;
     t->timed_out = false;
     if (timeout != MRTOS_WAIT_FOREVER) delay_insert(t, timeout);
+    MRTOS__TRACE(MRTOS_TRACE_BLOCK, t);
     g_current = NULL;
     mrtos_exit_critical(cs);
     port_park();
@@ -171,7 +176,10 @@ void mrtos__unblock_ready(mrtos_tcb_t *t)
 void mrtos__wake(mrtos_tcb_t *t)
 {
     uint32_t cs = mrtos_enter_critical();
-    if (t->state == MRTOS_TASK_BLOCKED) unblock(t);
+    if (t->state == MRTOS_TASK_BLOCKED) {
+        unblock(t);
+        MRTOS__TRACE(MRTOS_TRACE_WAKE, t);
+    }
     mrtos_exit_critical(cs);
 }
 
@@ -213,6 +221,7 @@ static void process_ticks(void)
             t->timed_out = true;
             record_jitter(t);
             ready_push(t);
+            MRTOS__TRACE(MRTOS_TRACE_TIMEOUT, t);
         }
     }
     mrtos__timer_process();
@@ -242,6 +251,7 @@ void mrtos__scheduler_loop(void)
         g_current = t;
         t->switches++;
         g_switches++;
+        MRTOS__TRACE(MRTOS_TRACE_DISPATCH, t);
         mrtos_hook_dispatch(t);
         port_dispatch(t);
         /* Per-task CPU accounting: the ticks that fired while this task
@@ -266,6 +276,7 @@ static void idle_task(void *arg)
     for (;;) {
         g_idle_ticks++;
         mrtos_hook_idle();
+        mrtos__power_idle();            /* tickless windows (power.c)   */
         port_idle();
         mrtos_task_yield();
     }
@@ -332,6 +343,7 @@ mrtos_err_t mrtos_task_create(mrtos_tcb_t *task, const char *name,
 
     cs = mrtos_enter_critical();
     ready_push(task);
+    MRTOS__TRACE(MRTOS_TRACE_CREATE, task);
     mrtos_exit_critical(cs);
     return MRTOS_OK;
 }
@@ -363,6 +375,7 @@ void mrtos_task_exit(void)
     mrtos_tcb_t *t = g_current;
     if (t) {
         t->state = MRTOS_TASK_TERMINATED;
+        MRTOS__TRACE(MRTOS_TRACE_EXIT, t);
         for (int i = 0; i < MRTOS_MAX_TASKS; i++)
             if (g_pool[i] == t) { g_pool[i] = NULL; break; }
         /* detach from any wait/delay list it may still be on */
@@ -479,17 +492,43 @@ mrtos_err_t mrtos_notify(mrtos_tcb_t *task, uint32_t value)
     return MRTOS_OK;
 }
 
+/* Sticky notifications: a notify that lands before the task calls
+ * mrtos_notify_wait() (or between its wake and the next wait) is held
+ * in the TCB and consumed by the next wait instead of being lost.
+ * The pending check and arming the wait happen under ONE critical
+ * section, so a notify from another task (or an ISR on ports that
+ * enter the kernel critical section) can never slip between them. */
 mrtos_err_t mrtos_notify_wait(uint32_t timeout, uint32_t *value_out)
 {
-    mrtos_err_t err = mrtos__block_current(&g_notif_wait, timeout);
+    uint32_t cs = mrtos_enter_critical();
     mrtos_tcb_t *t = g_current;
-    if (err == MRTOS_OK && t && t->notif_pending) {
+    if (t == NULL) {                        /* not started yet            */
+        mrtos_exit_critical(cs);
+        return MRTOS_ERR_GENERIC;
+    }
+    if (t->notif_pending) {                 /* sticky: consume right away */
         t->notif_pending = false;
         if (value_out) *value_out = t->notif_value;
-    } else {
-        t->notif_pending = false;   /* timed out */
+        mrtos_exit_critical(cs);
+        return MRTOS_OK;
     }
-    return err;
+    /* not pending: arm the wait under the same lock, then park        */
+    wait_push(&g_notif_wait, t);
+    t->state = MRTOS_TASK_BLOCKED;
+    t->timed_out = false;
+    if (timeout != MRTOS_WAIT_FOREVER) delay_insert(t, timeout);
+    MRTOS__TRACE(MRTOS_TRACE_BLOCK, t);
+    g_current = NULL;
+    mrtos_exit_critical(cs);
+    port_park();
+
+    if (t->timed_out) {
+        t->notif_pending = false;           /* timed out                  */
+        return MRTOS_ERR_TIMEOUT;
+    }
+    t->notif_pending = false;               /* woken by mrtos_notify      */
+    if (value_out) *value_out = t->notif_value;
+    return MRTOS_OK;
 }
 
 mrtos_err_t mrtos_notify_clear(void)
@@ -638,3 +677,47 @@ const char *mrtos_build_info(void)
 __attribute__((weak)) void mrtos_hook_idle(void) {}
 __attribute__((weak)) void mrtos_hook_tick(void) {}
 __attribute__((weak)) void mrtos_hook_dispatch(mrtos_tcb_t *t) { (void)t; }
+
+/* ------------------------------------------------------------------ */
+/* Tickless idle support (used by src/power.c)                         */
+/* ------------------------------------------------------------------ */
+/* The idle task calls mrtos__power_idle() between the user idle hook
+ * and port_idle(). The kernel's default is a no-op; power.c overrides
+ * it when MRTOS_ENABLE_TICKLESS is set. The port-side counterpart,
+ * port_sleep_ticks(), has a weak default here too: ports that cannot
+ * stop their tick source return 0 (nothing to credit) and the power
+ * manager simply never takes a window. */
+__attribute__((weak)) void mrtos__power_idle(void) {}
+__attribute__((weak)) uint32_t port_sleep_ticks(uint32_t ticks)
+{
+    (void)ticks;
+    return 0;
+}
+
+/* Next timed deadline in ticks for the tickless idle: 0 = nothing
+ * pending, 1 = an event is already due, otherwise the ticks until the
+ * earliest delayed wake-up (delays and blocking timeouts share the
+ * same sorted delay list). Caller: idle task context. */
+uint32_t mrtos__next_deadline(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    uint32_t d = 0;
+    if (g_delayed) {
+        int32_t delta = (int32_t)(g_delayed->wake_tick - g_ticks);
+        d = (delta <= 0) ? 1u : (uint32_t)delta;
+    }
+    mrtos_exit_critical(cs);
+    return d;
+}
+
+/* Credit ticks slept by a tickless window: queue them as pending so
+ * the scheduler loop processes expired delays, due timers and jitter
+ * accounting at its regular safe points — the same path a hardware
+ * tick interrupt takes. Caller: idle task context. */
+void mrtos__tick_advance(uint32_t n)
+{
+    if (n == 0) return;
+    uint32_t cs = mrtos_enter_critical();
+    g_pending_ticks += n;
+    mrtos_exit_critical(cs);
+}

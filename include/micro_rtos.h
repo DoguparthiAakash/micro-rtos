@@ -17,7 +17,7 @@
 #include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
-#define MRTOS_VERSION_MINOR 1
+#define MRTOS_VERSION_MINOR 2
 #define MRTOS_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -447,6 +447,110 @@ void        mrtos_svc_dump(void);           /* full registry report       */
 /* Critical sections (port-level: mask the tick source) */
 uint32_t mrtos_enter_critical(void);
 void     mrtos_exit_critical(uint32_t state);
+
+/* ------------------------------------------------------------------ */
+/* Execution trace recorder — the kernel's flight recorder (opt-in)    */
+/* ------------------------------------------------------------------ */
+/* Enable with -DMRTOS_ENABLE_TRACE=1. The scheduler's hot paths then
+ * report their events into a static ring of MRTOS_TRACE_DEPTH records;
+ * mrtos_trace_dump() prints the causal history — typically the moments
+ * right before a fault. A full ring overwrites the oldest records and
+ * counts the drops, so the dump always shows the most recent history.
+ * Disabled builds expose stubs that report an empty trace — zero RAM,
+ * zero CPU, applications still link. */
+typedef enum {
+    MRTOS_TRACE_CREATE = 0,     /* task created and made ready          */
+    MRTOS_TRACE_DISPATCH,       /* task was dispatched onto the CPU     */
+    MRTOS_TRACE_BLOCK,          /* task blocked (delay/sem/mutex/...)   */
+    MRTOS_TRACE_WAKE,           /* blocked task made ready by a wake    */
+    MRTOS_TRACE_TIMEOUT,        /* blocked task made ready by timeout   */
+    MRTOS_TRACE_EXIT            /* task exited                          */
+} mrtos_trace_event_t;
+
+uint32_t mrtos_trace_count(void);   /* records currently in the ring    */
+uint32_t mrtos_trace_dropped(void); /* records lost to ring wrap        */
+uint32_t mrtos_trace_total(void);   /* records ever written             */
+void     mrtos_trace_reset(void);   /* clear the ring                   */
+void     mrtos_trace_dump(void);    /* print the causal history         */
+
+/* ------------------------------------------------------------------ */
+/* Watchdog channels — deadline monitor for tasks, drivers and ISRs    */
+/* ------------------------------------------------------------------ */
+/* A channel is a named deadline contract: the owner kicks it
+ * periodically with mrtos_wdt_kick() and a health scan
+ * (mrtos_wdt_check()) detects any channel that has not been kicked
+ * within its window. Expired channels are re-armed inside the scan
+ * (no repeat firing); the expiry callback (MRTOS_WDT_F_RESET) runs
+ * after the scan released the lock, so it may call back into the
+ * kernel. MRTOS_WDT_F_ONESHOT latches the fault: the channel leaves
+ * the registry after its first expiry. Complementary to the service
+ * manager: channels guard ISRs, driver queues and code paths with no
+ * TCB. Kicks are ISR-safe via kernel critical sections; tick
+ * arithmetic is wrap-safe. Zero heap: the caller owns the struct. */
+typedef struct mrtos_wdt mrtos_wdt_t;
+typedef void (*mrtos_wdt_fn_t)(mrtos_wdt_t *w, void *arg);
+
+struct mrtos_wdt {
+    const char       *name;
+    uint32_t          window;           /* kick deadline in ticks        */
+    uint8_t           flags;            /* MRTOS_WDT_F_*                 */
+    mrtos_wdt_fn_t    cb;               /* expiry callback (F_RESET)     */
+    void             *arg;
+    volatile uint32_t last_kick;        /* tick of last kick             */
+    uint32_t          expiries;         /* total expiries seen           */
+    bool              registered;
+    struct mrtos_wdt *next;
+};
+
+mrtos_err_t mrtos_wdt_register(mrtos_wdt_t *w, const char *name,
+                               uint32_t window, uint8_t flags,
+                               mrtos_wdt_fn_t cb, void *arg);
+mrtos_err_t mrtos_wdt_unregister(mrtos_wdt_t *w);
+mrtos_err_t mrtos_wdt_kick(mrtos_wdt_t *w);     /* re-arm the deadline   */
+uint32_t    mrtos_wdt_remaining(const mrtos_wdt_t *w); /* ticks left     */
+uint32_t    mrtos_wdt_count(void);              /* channels registered   */
+uint32_t    mrtos_wdt_check(void);              /* health scan: # expired */
+void        mrtos_wdt_dump(void);               /* registry report       */
+
+/* ------------------------------------------------------------------ */
+/* Power manager — tickless idle with RUN / LIGHT / DEEP modes (opt-in) */
+/* ------------------------------------------------------------------ */
+/* Enable with -DMRTOS_ENABLE_TICKLESS=1 (and a port that implements
+ * port_sleep_ticks()). RUN (default) keeps the periodic tick exactly
+ * as before. LIGHT and DEEP stop the tick source for bounded idle
+ * windows: the manager asks the kernel for the next deadline (delayed
+ * tasks, blocking timeouts) and the timer module for the earliest
+ * expiry, sleeps up to that point (never past an event already due)
+ * and credits the ticks the port reports as slept, so wakes and
+ * timers fire exactly on time and jitter accounting keeps working.
+ * Disabled builds expose stubs returning MRTOS_ERR_NOT_INITIALIZED. */
+typedef enum {
+    MRTOS_POWER_RUN = 0,        /* periodic tick, no suppression        */
+    MRTOS_POWER_LIGHT,          /* short tickless windows               */
+    MRTOS_POWER_DEEP            /* long tickless windows                */
+} mrtos_power_mode_t;
+
+typedef struct {
+    uint32_t sleep_events;      /* tickless windows taken               */
+    uint32_t sleep_ticks;       /* total ticks slept                    */
+    uint32_t sleep_max;         /* longest window seen                  */
+} mrtos_power_stats_t;
+
+mrtos_err_t        mrtos_power_set_mode(mrtos_power_mode_t mode);
+mrtos_power_mode_t mrtos_power_get_mode(void);
+void               mrtos_power_stats(mrtos_power_stats_t *out);
+
+/* ------------------------------------------------------------------ */
+/* CRC utilities — tiny checksums for payloads, config blocks, frames  */
+/* ------------------------------------------------------------------ */
+/* Bit-at-a-time implementations: zero tables, zero heap, a handful of
+ * code bytes — suitable for every profile including TINY.
+ *   mrtos_crc8()  : CRC-8, poly 0x07, init 0x00 (netbus frames);
+ *                   check("123456789") = 0xF4.
+ *   mrtos_crc16() : CRC-16/CCITT-FALSE, poly 0x1021, init 0xFFFF;
+ *                   check("123456789") = 0x29B1. */
+uint8_t  mrtos_crc8(const void *data, size_t len);
+uint16_t mrtos_crc16(const void *data, size_t len);
 
 /* ------------------------------------------------------------------ */
 /* Inter-device communication bus (ESP-NOW-style) — OFF by default     */
