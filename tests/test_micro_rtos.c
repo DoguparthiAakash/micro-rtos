@@ -249,6 +249,40 @@ static uint8_t poolbuf[128];            /* 12 B blocks -> 8 x 16 B blocks */
 /* --- deferred ring logger --- */
 static uint8_t logbuf[512];             /* 4 x 128 B record slots         */
 
+/* --- tickless idle / power manager --- */
+static volatile uint32_t g_pw_wake, g_pw_target;
+static volatile int g_pw_ok;
+static void power_sleeper(void *arg)
+{
+    (void)arg;
+    uint32_t t0 = mrtos_tick_count();
+    mrtos_task_delay_ms(200);           /* idle goes tickless meanwhile   */
+    g_pw_wake   = mrtos_tick_count();
+    g_pw_target = t0 + MRTOS_MS_TO_TICKS(200);
+    g_pw_ok = 1;
+}
+
+static mrtos_timer_t pw_timer;
+static volatile int g_pw_timer_fired;
+static void pw_timer_cb(void *arg) { (void)arg; g_pw_timer_fired = 1; }
+
+/* --- heap integrity: payload overrun into the next header --- */
+static volatile int g_memcorrupt_ok;
+static mrtos_mem_health_t g_mh;
+static void mem_corrupt_task(void *arg)
+{
+    (void)arg;
+    char *cp = mrtos_mem_alloc(64);
+    char *cd = mrtos_mem_alloc(64);
+    int ok = (cp != NULL && cd != NULL);
+    ok &= mrtos_mem_check(&g_mh);       /* healthy right after alloc      */
+    cp[64] = 0;                         /* overrun: clobber next header   */
+    ok &= !mrtos_mem_check(&g_mh);
+    ok &= (g_mh.errors >= 1);
+    g_memcorrupt_ok = ok;
+    /* pool intentionally left corrupt: no free afterwards */
+}
+
 /* --- stack guard: deep recursion exercises the watermark --- */
 static volatile size_t g_deep_free, g_deep_total;
 static volatile int g_deep_over, g_deep_ok;
@@ -383,7 +417,17 @@ static void runner_task(void *arg)
     mrtos_task_delay_ms(100);
     check(g_mem_ok == 1, "alloc/calloc/free/defrag round-trip");
     check(mrtos_mem_leak_count() == 0, "no leaks after frees");
-    mrtos_mem_dump();
+
+    printf("--- heap integrity checker ---\n");
+    check(mrtos_mem_check(NULL), "checker accepts NULL report");
+    check(mrtos_mem_check(&g_mh) && g_mh.errors == 0,
+          "healthy pool passes integrity check");
+    g_memcorrupt_ok = 0;
+    mrtos_task_create(&tA, "memcor", mem_corrupt_task, NULL, 3);
+    mrtos_task_delay_ms(100);
+    check(g_memcorrupt_ok == 1,
+          "payload overrun into next header detected");
+    mrtos_mem_dump();                   /* visual: corrupt header + counters */
 
     printf("--- deterministic timing (jitter) ---\n");
     mrtos_stats_t stj;
@@ -395,6 +439,51 @@ static void runner_task(void *arg)
            (unsigned)stj.jitter_max, (unsigned)stj.jitter_events);
 #endif
     printf("  build: %s\n", mrtos_build_info());
+
+    printf("--- tickless idle / power manager ---\n");
+    mrtos_power_stats_t ps;
+    check(mrtos_power_set_mode(MRTOS_POWER_RUN) == MRTOS_OK, "power mode API (RUN)");
+    check(mrtos_power_get_mode() == MRTOS_POWER_RUN, "mode reported back");
+    mrtos_power_stats(&ps);
+    check(ps.sleep_events == 0, "no tickless sleep in RUN mode");
+
+    check(mrtos_power_set_mode((mrtos_power_mode_t)42) == MRTOS_ERR_INVALID_PARAM,
+          "invalid mode rejected");
+
+    /* DEEP: task delays 200 ms while the idle task sleeps tickless */
+    check(mrtos_power_set_mode(MRTOS_POWER_DEEP) == MRTOS_OK, "DEEP mode selected");
+    g_pw_ok = 0;
+    mrtos_task_create(&tA, "pwsleep", power_sleeper, NULL, 3);
+    for (int i = 0; i < 40 && !g_pw_ok; i++)
+        mrtos_task_delay_ms(25);
+    check(g_pw_ok == 1, "sleeper ran under tickless idle");
+    check(g_pw_wake >= g_pw_target && g_pw_wake < g_pw_target + 5,
+          "woke on its deadline (no early wake, no drift)");
+    mrtos_power_stats(&ps);
+    check(ps.sleep_events > 0 && ps.sleep_ticks > 0, "tickless windows credited");
+    check(ps.sleep_max >= 1, "longest window recorded");
+    printf("  power: %lu windows, %lu ticks slept (max %lu), wake at %lu of %lu\n",
+           (unsigned long)ps.sleep_events, (unsigned long)ps.sleep_ticks,
+           (unsigned long)ps.sleep_max, (unsigned long)g_pw_wake,
+           (unsigned long)g_pw_target);
+
+    /* a one-shot software timer must also end a tickless window */
+    g_pw_timer_fired = 0;
+    check(mrtos_timer_create(&pw_timer, "pwt", MRTOS_TIMER_ONE_SHOT, 150,
+                             pw_timer_cb, NULL) == MRTOS_OK, "timer created (tickless)");
+    check(mrtos_timer_start(&pw_timer) == MRTOS_OK, "timer started (tickless)");
+    for (int i = 0; i < 40 && !g_pw_timer_fired; i++)
+        mrtos_task_delay_ms(25);
+    check(g_pw_timer_fired == 1, "one-shot timer fires during tickless idle");
+    mrtos_power_set_mode(MRTOS_POWER_RUN);      /* restore for later tests */
+
+#if MRTOS_TIMING_JITTER_STATS
+    {
+        mrtos_stats_t stp;
+        mrtos_get_stats(&stp);
+        check(stp.jitter_max <= 10, "jitter budget held through tickless idle");
+    }
+#endif
 
     printf("--- service manager ---\n");
     mrtos_sem_init(&stall_sem, 0);
@@ -501,6 +590,13 @@ static void runner_task(void *arg)
     check(mrtos_log_count() == 4 && mrtos_log_dropped() == 3,
           "full ring wraps, oldest records dropped");
     mrtos_log_dump();                   /* visual: tags + tick stamps   */
+
+    printf("--- CRC utilities ---\n");
+    check(mrtos_crc8("123456789", 9) == 0xF4, "CRC-8 standard check value 0xF4");
+    check(mrtos_crc16("123456789", 9) == 0x29B1,
+          "CRC-16/CCITT-FALSE check value 0x29B1");
+    check(mrtos_crc8("", 0) == 0x00, "CRC-8 of empty input is the init value");
+    check(mrtos_crc16("", 0) == 0xFFFF, "CRC-16 of empty input is the init value");
 
     printf("--- stack guard + per-task accounting ---\n");
     check(mrtos_task_stack_free(NULL) == 0, "NULL task handled");

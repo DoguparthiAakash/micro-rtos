@@ -3,7 +3,7 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 WARN     = -Wall -Wextra -std=c11
 INC      = -Iinclude -Isrc/port
-KERNEL_SRC = src/kernel.c src/sync.c src/queue.c src/timer.c src/fault.c src/memtrack.c src/service.c src/netbus.c src/pool.c src/log.c
+KERNEL_SRC = src/kernel.c src/sync.c src/queue.c src/timer.c src/fault.c src/memtrack.c src/service.c src/netbus.c src/pool.c src/log.c src/power.c src/crc.c
 PORT_SRC   = src/port/port_posix.c
 BUILD = build
 
