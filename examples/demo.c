@@ -17,11 +17,13 @@ static mrtos_workq_t workq;
 static mrtos_event_t ready_event;
 static mrtos_sem_t data_sem;
 static mrtos_timer_t blink_timer;
+static mrtos_wdt_t wdt_sensors, wdt_blink;
+static volatile uint32_t blink_count;
+static volatile uint32_t work_done;
+static volatile uint32_t demo_wdt_fires;
 
 static uint8_t stream_buf[MRTOS_STREAM_SIZE];
 static uint32_t sensor_msg[2];
-static volatile uint32_t blink_count;
-static volatile uint32_t work_done;
 
 #define SAY(...) do { \
     mrtos_mutex_lock(&print_lock, MRTOS_WAIT_FOREVER); \
@@ -29,11 +31,22 @@ static volatile uint32_t work_done;
     mrtos_mutex_unlock(&print_lock); \
 } while (0)
 
-/* ---- software timer callback (runs in scheduler context) ---- */
+static void sensors_stalled(mrtos_wdt_t *w, void *arg)
+{
+    (void)arg;
+    SAY("[wdt   ] channel '%s' expired! (feeding hardware watchdog would go here)\n",
+        w->name);
+    demo_wdt_fires++;
+}
+
+/* ---- software timer callback (runs in scheduler context) ----
+ * Watchdog kicks are critical-section guarded, so they are also legal
+ * from this context on every port. */
 static void blink_cb(void *arg)
 {
     (void)arg;
     blink_count++;
+    mrtos_wdt_kick(&wdt_blink);
 }
 
 /* ---- work queue item ---- */
@@ -62,6 +75,7 @@ static void sensor_task(void *arg)
         mrtos_queue_send(&sensor_q, &i, MRTOS_WAIT_FOREVER);
         mrtos_sem_post(&data_sem);
         SAY("[sensor] sample %lu queued\n", (unsigned long)i);
+        mrtos_wdt_kick(&wdt_sensors);   /* deadline contract: 150 ms     */
         mrtos_task_delay_ms(30);
     }
     mrtos_event_set(&ready_event, 1u);          /* batch complete */
@@ -152,6 +166,26 @@ static void monitor_task(void *arg)
            (int)mrtos_power_get_mode(), (unsigned long)pw.sleep_events,
            (unsigned long)pw.sleep_ticks, (unsigned long)pw.sleep_max);
 
+    /* watchdog channels: the sensor task finished its batch at ~170 ms
+     * and (deliberately) stopped kicking — the health scan flags it as
+     * stalled, the expiry callback fires and the channel re-arms. A
+     * real application would restart the producer or feed the hardware
+     * watchdog here. The blink channel (window 400 ms) is still within
+     * its window, so it reports healthy. */
+    uint32_t expired = mrtos_wdt_check();
+    printf("[wdt   ] channels=%lu expired=%lu stalls=%lu\n",
+           (unsigned long)mrtos_wdt_count(), (unsigned long)expired,
+           (unsigned long)demo_wdt_fires);
+    mrtos_wdt_dump();
+
+#if MRTOS_ENABLE_TRACE
+    printf("[trace ] %lu scheduler events recorded; flight recorder:\n",
+           (unsigned long)mrtos_trace_total());
+    mrtos_trace_dump();
+#else
+    printf("[trace ] disabled in this build (make trace enables it)\n");
+#endif
+
     /* heap integrity + CRC helpers */
     mrtos_mem_init();
     printf("[mem   ] heap integrity: %s\n",
@@ -181,6 +215,14 @@ int main(void)
     mrtos_queue_init(&sensor_q, sensor_msg, sizeof(uint32_t), 2);
     mrtos_stream_init(&stream, stream_buf, sizeof(stream_buf));
     mrtos_workq_init(&workq);
+
+    /* watchdog channels guard the demo pipelines without owning a
+     * task slot: the sensor feed (kicked every 30 ms) and the timer
+     * callback (kicked from scheduler context) */
+    mrtos_wdt_register(&wdt_sensors, "sensors", MRTOS_MS_TO_TICKS(150),
+                       MRTOS_WDT_F_RESET, sensors_stalled, NULL);
+    mrtos_wdt_register(&wdt_blink, "blink", MRTOS_MS_TO_TICKS(400),
+                       0, NULL, NULL);
 
     /* tickless idle: while every task is blocked, the idle task stops
      * the tick and sleeps up to the next deadline — delays and timers

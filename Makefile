@@ -3,11 +3,11 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 WARN     = -Wall -Wextra -std=c11
 INC      = -Iinclude -Isrc/port
-KERNEL_SRC = src/kernel.c src/sync.c src/queue.c src/timer.c src/fault.c src/memtrack.c src/service.c src/netbus.c src/pool.c src/log.c src/power.c src/crc.c
+KERNEL_SRC = src/kernel.c src/sync.c src/queue.c src/timer.c src/fault.c src/memtrack.c src/service.c src/netbus.c src/pool.c src/log.c src/power.c src/crc.c src/trace.c src/watchdog.c
 PORT_SRC   = src/port/port_posix.c
 BUILD = build
 
-.PHONY: all test demo tiny clean speed size net
+.PHONY: all test demo tiny clean speed size net trace bench
 
 # Optimization: default speed (-O2); `make OPT=size` builds for footprint.
 ifeq ($(OPT),size)
@@ -21,6 +21,13 @@ endif
 # to any target, e.g. `make net` or `make test NETBUS=1`.
 ifdef NETBUS
 OPTFLAGS += -DMRTOS_ENABLE_NETBUS=1
+endif
+
+# Execution trace recorder (opt-in, off by default): `make trace` builds
+# and runs the test suite with the scheduler flight recorder enabled;
+# `make test TRACE=1` combines it with any other target.
+ifdef TRACE
+OPTFLAGS += -DMRTOS_ENABLE_TRACE=1
 endif
 
 all: test demo
@@ -39,11 +46,17 @@ $(BUILD)/test: tests/test_micro_rtos.c $(BUILD)/libmrtos.a
 $(BUILD)/demo: examples/demo.c $(BUILD)/libmrtos.a
 	$(CC) $(WARN) $(CFLAGS) $(OPTFLAGS) $(INC) -pthread $< $(BUILD)/libmrtos.a $(LDFLAGS) -o $@
 
+$(BUILD)/bench: examples/bench.c $(BUILD)/libmrtos.a
+	$(CC) $(WARN) $(CFLAGS) $(OPTFLAGS) $(INC) -pthread $< $(BUILD)/libmrtos.a $(LDFLAGS) -o $@
+
 test: $(BUILD)/test
 	./$(BUILD)/test
 
 demo: $(BUILD)/demo
 	./$(BUILD)/demo
+
+bench: $(BUILD)/bench
+	./$(BUILD)/bench
 
 tiny:
 	$(MAKE) clean
@@ -60,6 +73,10 @@ size:
 net:
 	$(MAKE) clean
 	$(MAKE) test NETBUS=1
+
+trace:
+	$(MAKE) clean
+	$(MAKE) test TRACE=1
 
 clean:
 	rm -rf $(BUILD) *.o src/port/*.o
