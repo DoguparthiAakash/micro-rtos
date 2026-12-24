@@ -35,6 +35,15 @@ void port_tick_stop(void);
 /* Idle: save power / let the port breathe between ticks. */
 void port_idle(void);
 
+/* ---- Tickless idle (optional; used by src/power.c) ----
+ * Stop the tick source, sleep for up to `ticks` ticks, restart the
+ * tick source and return the whole number of ticks actually slept —
+ * the kernel credits that count so delays and timers stay exact.
+ * Return 0 when the port cannot stop its tick source (nothing to
+ * credit; the power manager then never takes a window). The kernel
+ * provides a weak default with exactly that behavior. */
+uint32_t port_sleep_ticks(uint32_t ticks);
+
 /* ---- Stack guard (optional override) ----
  * The kernel fills every task stack with MRTOS_STACK_FILL_WORD at creation
  * and parks MRTOS_STACK_CANARY_WORD at the bottom word. The weak default

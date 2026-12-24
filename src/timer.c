@@ -34,6 +34,24 @@ void mrtos__timer_process(void)
     }
 }
 
+/* Earliest active timer expiry for the tickless idle: 0 = none active,
+ * 1 = an expiry is already due, otherwise the ticks until it fires.
+ * Caller: idle task context (power.c). */
+uint32_t mrtos__timer_next_deadline(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    uint32_t now = mrtos_tick_count();
+    uint32_t d = 0;
+    for (mrtos_timer_t *t = g_timers; t; t = t->next) {
+        if (!t->active) continue;
+        int32_t delta = (int32_t)(t->expiry - now);
+        uint32_t v = (delta <= 0) ? 1u : (uint32_t)delta;
+        if (d == 0 || v < d) d = v;
+    }
+    mrtos_exit_critical(cs);
+    return d;
+}
+
 mrtos_err_t mrtos_timer_create(mrtos_timer_t *t, const char *name,
                                mrtos_timer_type_t type, uint32_t period_ms,
                                mrtos_timer_cb_t cb, void *arg)
