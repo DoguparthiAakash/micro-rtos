@@ -144,6 +144,20 @@ static void monitor_task(void *arg)
            (unsigned long)mrtos_uptime_ms(), (unsigned long)s.ticks,
            (unsigned long)s.switches, (unsigned long)s.tasks,
            (unsigned long)s.idle_ticks);
+
+    /* power manager: tickless windows taken while tasks were blocked */
+    mrtos_power_stats_t pw;
+    mrtos_power_stats(&pw);
+    printf("[power ] mode=%d tickless windows=%lu ticks slept=%lu (max %lu)\n",
+           (int)mrtos_power_get_mode(), (unsigned long)pw.sleep_events,
+           (unsigned long)pw.sleep_ticks, (unsigned long)pw.sleep_max);
+
+    /* heap integrity + CRC helpers */
+    mrtos_mem_init();
+    printf("[mem   ] heap integrity: %s\n",
+           mrtos_mem_check(NULL) ? "OK" : "CORRUPT");
+    printf("[crc   ] crc8=0x%02x crc16=0x%04x (\"micro-rtos\")\n",
+           mrtos_crc8("micro-rtos", 10), mrtos_crc16("micro-rtos", 10));
     fflush(stdout);
     exit(0);
 }
@@ -167,6 +181,11 @@ int main(void)
     mrtos_queue_init(&sensor_q, sensor_msg, sizeof(uint32_t), 2);
     mrtos_stream_init(&stream, stream_buf, sizeof(stream_buf));
     mrtos_workq_init(&workq);
+
+    /* tickless idle: while every task is blocked, the idle task stops
+     * the tick and sleeps up to the next deadline — delays and timers
+     * still fire exactly on time */
+    mrtos_power_set_mode(MRTOS_POWER_DEEP);
 
     mrtos_task_create(&t_blink,     "blink",  blink_task,     NULL, 1);
     mrtos_task_create(&t_sensor,    "sensor", sensor_task,    NULL, 2);

@@ -4,7 +4,7 @@
  * Derived from TinyOS (https://github.com/cmc-labo/tinyos-rtos, MIT).
  * Shrunk to the core kernel and extended with task notifications,
  * a work queue, a stream buffer, runtime hooks, scalable kernel
- * profiles and fully static memory.
+ * profiles, fully static memory, tickless idle and heap diagnostics.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -17,7 +17,7 @@
 #include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
-#define MRTOS_VERSION_MINOR 1
+#define MRTOS_VERSION_MINOR 2
 #define MRTOS_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -291,6 +291,33 @@ typedef struct {
 void mrtos_get_stats(mrtos_stats_t *out);
 
 /* ------------------------------------------------------------------ */
+/* Power management: tickless idle                                     */
+/* ------------------------------------------------------------------ */
+/* In the RUN mode (default) the periodic tick runs exactly as before.
+ * In LIGHT/DEEP the idle task stops the tick source and sleeps until
+ * the next timed event (delayed task, blocking timeout or software
+ * timer), crediting the slept ticks on wake via port_sleep_ticks()
+ * (see src/port/port.h). LIGHT caps the sleep window for fast average
+ * wake-up latency; DEEP sleeps up to the next deadline or
+ * MRTOS_TICKLESS_MAX_SLEEP. Ports that cannot stop their tick source
+ * return 0 from port_sleep_ticks() and no suppression happens. */
+typedef enum {
+    MRTOS_POWER_RUN  = 0,           /* periodic tick, no tickless sleep  */
+    MRTOS_POWER_LIGHT,              /* tickless, window <= LIGHT_MAX     */
+    MRTOS_POWER_DEEP                /* tickless, up to next deadline     */
+} mrtos_power_mode_t;
+
+typedef struct {
+    uint32_t sleep_events;          /* tickless windows taken            */
+    uint32_t sleep_ticks;           /* ticks credited through sleep      */
+    uint32_t sleep_max;             /* longest single window (ticks)     */
+} mrtos_power_stats_t;
+
+mrtos_err_t        mrtos_power_set_mode(mrtos_power_mode_t mode);
+mrtos_power_mode_t mrtos_power_get_mode(void);
+void               mrtos_power_stats(mrtos_power_stats_t *out);
+
+/* ------------------------------------------------------------------ */
 /* Compile-time optimization knobs                                     */
 /* ------------------------------------------------------------------ */
 /* Report the build configuration the kernel was compiled with. */
@@ -344,6 +371,20 @@ size_t      mrtos_mem_used_bytes(void);
 size_t      mrtos_mem_free_bytes(void);
 uint32_t    mrtos_mem_leak_count(void);     /* blocks allocated but never freed */
 void        mrtos_mem_dump(void);           /* human-readable memory report    */
+
+/* Heap integrity checker: walks the whole pool and verifies every block
+ * header (magic, bounds, exact total size), the coalescing invariant
+ * (no two adjacent free blocks) and the accounting cross-check (used
+ * bytes and outstanding allocations must match the counters). Detects
+ * payload overruns that clobbered the next header. out may be NULL. */
+typedef struct {
+    uint32_t errors;                /* problems found (0 = healthy)      */
+    uint32_t blocks_used, blocks_free;
+    size_t   bytes_used, bytes_free;
+    size_t   first_bad_offset;      /* offset of first corrupt header    */
+} mrtos_mem_health_t;
+
+bool mrtos_mem_check(mrtos_mem_health_t *out);   /* false = damaged   */
 
 /* Diagnostics output hook (weak: defaults to printf on the POSIX port).
  * Override on bare metal to route to UART / RTT / ITM. */
@@ -507,5 +548,15 @@ mrtos_err_t mrtos_bus_rx_frame(mrtos_bus_t *bus, const uint8_t *raw, size_t len)
 mrtos_bus_node_t *mrtos_bus_peer(mrtos_bus_t *bus, uint8_t node_id);
 uint32_t mrtos_bus_prune_peers(mrtos_bus_t *bus, uint32_t timeout_ticks);
 void mrtos_bus_dump(mrtos_bus_t *bus);
+
+/* ------------------------------------------------------------------ */
+/* CRC utilities — tiny checksums for payloads, config blocks, frames  */
+/* ------------------------------------------------------------------ */
+/* mrtos_crc8() is the same CRC the netbus frames use (poly 0x07,
+ * MSB-first, init 0x00); standard check value for "123456789" = 0xF4.
+ * mrtos_crc16() is CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF);
+ * check value for "123456789" = 0x29B1. Zero heap, zero tables. */
+uint8_t  mrtos_crc8(const void *data, size_t len);
+uint16_t mrtos_crc16(const void *data, size_t len);
 
 #endif /* MICRO_RTOS_H */
