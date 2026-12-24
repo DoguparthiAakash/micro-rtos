@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "micro_rtos.h"
 #include "port/port.h"
+#include "trace.h"
 
 /* ------------------------------------------------------------------ */
 /* Internal state (all static — no heap)                               */
@@ -141,6 +142,7 @@ static void unblock(mrtos_tcb_t *t)
     if (t->state == MRTOS_TASK_BLOCKED) delay_remove(t);
     t->delay_next = NULL;
     ready_push(t);
+    MRTOS__TRACE(MRTOS_TRACE_WAKE, t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -155,6 +157,7 @@ mrtos_err_t mrtos__block_current(mrtos_tcb_t **wait_list, uint32_t timeout)
     t->timed_out = false;
     if (timeout != MRTOS_WAIT_FOREVER) delay_insert(t, timeout);
     g_current = NULL;
+    MRTOS__TRACE(MRTOS_TRACE_BLOCK, t);
     mrtos_exit_critical(cs);
     port_park();
     return t->timed_out ? MRTOS_ERR_TIMEOUT : MRTOS_OK;
@@ -168,6 +171,7 @@ void mrtos__unblock_ready(mrtos_tcb_t *t)
         delay_remove(t);
         t->delay_next = NULL;
         ready_push(t);
+        MRTOS__TRACE(MRTOS_TRACE_WAKE, t);
     }
 }
 
@@ -216,6 +220,7 @@ static void process_ticks(void)
             t->timed_out = true;
             record_jitter(t);
             ready_push(t);
+            MRTOS__TRACE(MRTOS_TRACE_TIMEOUT, t);
         }
     }
     mrtos__timer_process();
@@ -245,6 +250,7 @@ void mrtos__scheduler_loop(void)
         g_current = t;
         t->switches++;
         g_switches++;
+        MRTOS__TRACE(MRTOS_TRACE_DISPATCH, t);
         mrtos_hook_dispatch(t);
         port_dispatch(t);
         /* Per-task CPU accounting: the ticks that fired while this task
@@ -364,6 +370,7 @@ mrtos_err_t mrtos_task_create(mrtos_tcb_t *task, const char *name,
 
     cs = mrtos_enter_critical();
     ready_push(task);
+    MRTOS__TRACE(MRTOS_TRACE_CREATE, task);
     mrtos_exit_critical(cs);
     return MRTOS_OK;
 }
@@ -402,6 +409,7 @@ void mrtos_task_exit(void)
         t->wait_list = NULL;
         delay_remove(t);
         mrtos__fault_task_exit();           /* release its try/catch frames */
+        MRTOS__TRACE(MRTOS_TRACE_EXIT, t);
     }
     g_current = NULL;
     mrtos_exit_critical(cs);
@@ -418,6 +426,7 @@ void mrtos_task_delay(uint32_t ticks)
     t->timed_out = false;
     delay_insert(t, ticks);
     g_current = NULL;
+    MRTOS__TRACE(MRTOS_TRACE_BLOCK, t);
     mrtos_exit_critical(cs);
     port_park();
 }
