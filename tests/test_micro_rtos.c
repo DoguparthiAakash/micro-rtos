@@ -249,6 +249,42 @@ static uint8_t poolbuf[128];            /* 12 B blocks -> 8 x 16 B blocks */
 /* --- deferred ring logger --- */
 static uint8_t logbuf[512];             /* 4 x 128 B record slots         */
 
+/* --- queue peek + flush: blocked sender wakes when consumer flushes --- */
+static mrtos_queue_t qf, qf2;
+static uint32_t qfbuf[4], qf2buf[2];
+static volatile int g_flush_send_ok = -1;
+static void flush_sender(void *arg)
+{
+    (void)arg;
+    uint32_t val = 7;
+    g_flush_send_ok = (mrtos_queue_send(&qf2, &val, 500) == MRTOS_OK);
+}
+static void flusher_task(void *arg)
+{
+    (void)arg;
+    mrtos_task_delay_ms(30);            /* let the sender block on full  */
+    mrtos_queue_flush(&qf2);
+}
+
+/* --- stream flush --- */
+static mrtos_stream_t sf;
+static uint8_t sfbuf[16];
+
+/* --- scheduler trace: helper blocks once, then exits --- */
+#if MRTOS_ENABLE_TRACE
+static mrtos_sem_t trace_sem;
+static void trace_helper(void *arg)
+{
+    (void)arg;
+    mrtos_sem_wait(&trace_sem, 40);     /* BLOCK, then TIMEOUT, then exit */
+}
+#endif
+
+/* --- diagnostics shell --- */
+#if MRTOS_ENABLE_SHELL
+static char shbuf[MRTOS_SHELL_MAX_LINE];
+#endif
+
 /* --- stack guard: deep recursion exercises the watermark --- */
 static volatile size_t g_deep_free, g_deep_total;
 static volatile int g_deep_over, g_deep_ok;
@@ -540,6 +576,140 @@ static void runner_task(void *arg)
 #endif
     check(g_deep_over == 0, "no overflow under deep recursion");
     mrtos_task_dump();                  /* visual: ps-style table       */
+
+    printf("--- queue peek + flush ---\n");
+    mrtos_queue_init(&qf, qfbuf, sizeof(uint32_t), 4);
+    v = 11; mrtos_queue_send(&qf, &v, 0);
+    v = 22; mrtos_queue_send(&qf, &v, 0);
+    check(mrtos_queue_count(&qf) == 2, "two items queued");
+    check(mrtos_queue_peek(&qf, &v) == MRTOS_OK && v == 11,
+          "peek returns head without consuming");
+    check(mrtos_queue_count(&qf) == 2, "peek does not consume");
+    check(mrtos_queue_peek(&qf, &v) == MRTOS_OK && v == 11,
+          "peek is repeatable");
+    check(mrtos_queue_flush(&qf) == MRTOS_OK, "queue flushed");
+    check(mrtos_queue_count(&qf) == 0, "flush empties the queue");
+    check(mrtos_queue_peek(&qf, &v) == MRTOS_ERR_TIMEOUT,
+          "peek on empty queue times out");
+
+    printf("--- flush wakes blocked senders ---\n");
+    mrtos_queue_init(&qf2, qf2buf, sizeof(uint32_t), 2);
+    v = 1;
+    mrtos_queue_send(&qf2, &v, 0);
+    mrtos_queue_send(&qf2, &v, 0);              /* fill: 2/2               */
+    g_flush_send_ok = -1;
+    mrtos_task_create(&tA, "f-send", flush_sender, NULL, 3);
+    mrtos_task_create(&tB, "f-flush", flusher_task, NULL, 3);
+    mrtos_task_delay_ms(150);
+    check(g_flush_send_ok == 1, "blocked sender wakes after flush");
+    check(mrtos_queue_count(&qf2) == 1, "sender re-enqueued after flush");
+
+    printf("--- stream flush ---\n");
+    mrtos_stream_init(&sf, sfbuf, sizeof(sfbuf));
+    mrtos_stream_write(&sf, "abcdef", 6, 0);
+    check(mrtos_stream_count(&sf) == 6, "stream holds six bytes");
+    check(mrtos_stream_flush(&sf) == MRTOS_OK && mrtos_stream_count(&sf) == 0,
+          "stream flushed empty");
+    mrtos_stream_write(&sf, "xyz", 3, 0);
+    uint8_t sfrx[4] = { 0 };
+    check(mrtos_stream_read(&sf, sfrx, 3, 0) == MRTOS_OK &&
+          memcmp(sfrx, "xyz", 3) == 0, "stream usable after flush");
+
+    printf("--- task lookup + cpu load ---\n");
+    check(mrtos_task_count() >= 1, "task count reports live tasks");
+    check(mrtos_task_find_by_name("runner") == mrtos_task_current(),
+          "find_by_name locates the runner");
+    check(mrtos_task_find_by_name("no-such-task-xyz") == NULL,
+          "find_by_name misses unknown names");
+    check(mrtos_task_find_by_name(NULL) == NULL &&
+          mrtos_task_find_by_name("") == NULL,
+          "find_by_name rejects NULL/empty names");
+    uint32_t load = mrtos_cpu_load_pct();
+    check(load <= 100, "cpu load within 0..100");
+    printf("  cpu load: %u%%\n", (unsigned)load);
+
+    printf("--- scheduler trace ---\n");
+#if MRTOS_ENABLE_TRACE
+    mrtos_sem_init(&trace_sem, 0);
+    mrtos_trace_clear();
+    /* the runner holds the CPU until it parks, so the only record
+     * between clear and the scan is the helper's CREATE event        */
+    mrtos_task_create(&tA, "traced", trace_helper, NULL, 3);
+    check(mrtos_trace_count() == 1, "exactly the CREATE record stored");
+    mrtos_trace_rec_t rec;
+    bool seen_create = false;
+    for (uint32_t i = 0; i < mrtos_trace_count(); i++) {
+        mrtos_trace_get(i, &rec);
+        if (rec.ev == MRTOS_TRACE_CREATE && strcmp(rec.name, "traced") == 0)
+            seen_create = true;
+    }
+    check(seen_create, "CREATE event carries the task name");
+    check(!mrtos_trace_get(mrtos_trace_count(), &rec),
+          "trace_get past the end returns false");
+    mrtos_task_delay_ms(120);           /* helper: BLOCK, TIMEOUT, EXIT  */
+    check(mrtos_trace_total() >= 4, "block/timeout/exit events recorded");
+    check(mrtos_trace_count() <= MRTOS_TRACE_DEPTH,
+          "ring accounting stays within depth");
+    mrtos_trace_dump();                 /* visual: tick-stamped events   */
+#else
+    mrtos_trace_rec_t rec;
+    check(mrtos_trace_init() == MRTOS_ERR_NOT_INITIALIZED,
+          "trace compiled out: init reports NOT_INITIALIZED");
+    check(mrtos_trace_count() == 0 && mrtos_trace_total() == 0 &&
+          mrtos_trace_dropped() == 0, "trace compiled out: counters zero");
+    check(!mrtos_trace_get(0, &rec),
+          "trace compiled out: get returns false");
+    mrtos_trace_clear();                /* no-ops must be safe to call   */
+    mrtos_trace_dump();
+#endif
+
+    printf("--- diagnostics shell ---\n");
+#if MRTOS_ENABLE_SHELL
+    check(mrtos_shell_init(shbuf, sizeof(shbuf)) == MRTOS_OK, "shell init");
+    check(mrtos_shell_exec("help") == MRTOS_OK, "exec help");
+    check(mrtos_shell_exec("version") == MRTOS_OK, "exec version");
+    check(mrtos_shell_exec("uptime") == MRTOS_OK, "exec uptime");
+    check(mrtos_shell_exec("stats") == MRTOS_OK, "exec stats");
+    check(mrtos_shell_exec("load") == MRTOS_OK, "exec load");
+    check(mrtos_shell_exec("ps") == MRTOS_OK, "exec ps");
+    check(mrtos_shell_exec("mem") == MRTOS_OK, "exec mem");
+    check(mrtos_shell_exec("log") == MRTOS_OK, "exec log");
+    check(mrtos_shell_exec("svc") == MRTOS_OK, "exec svc");
+    check(mrtos_shell_exec("find runner") == MRTOS_OK, "exec find <task>");
+    check(mrtos_shell_exec("find") == MRTOS_ERR_INVALID_PARAM,
+          "find without argument rejected");
+    check(mrtos_shell_exec("bogus") == MRTOS_ERR_INVALID_PARAM,
+          "unknown command rejected");
+    check(mrtos_shell_exec("") == MRTOS_ERR_INVALID_PARAM,
+          "empty command rejected");
+    check(mrtos_shell_feed("sta", 3) == MRTOS_OK, "feed accepts partial line");
+    check(mrtos_shell_feed("ts\r\n", 4) == MRTOS_OK,
+          "chunked CRLF line executed");
+    check(mrtos_shell_feed("nope\n", 5) == MRTOS_ERR_INVALID_PARAM,
+          "feed executes the line and reports the result");
+    char longline[140];
+    memset(longline, 'a', sizeof(longline) - 1);
+    longline[sizeof(longline) - 1] = '\n';
+    check(mrtos_shell_feed(longline, sizeof(longline)) == MRTOS_ERR_NO_MEMORY,
+          "overlong line discarded, feed reports NO_MEMORY");
+    check(mrtos_shell_feed("help\n", 5) == MRTOS_OK,
+          "shell still working after a discarded line");
+#if MRTOS_ENABLE_TRACE
+    check(mrtos_shell_exec("trace") == MRTOS_OK, "exec trace");
+    check(mrtos_shell_exec("traceclear") == MRTOS_OK, "exec traceclear");
+#endif
+#else
+    char tmp[32];
+    check(mrtos_shell_init(tmp, sizeof(tmp)) == MRTOS_ERR_NOT_INITIALIZED,
+          "shell compiled out: init reports NOT_INITIALIZED");
+    check(mrtos_shell_exec("help") == MRTOS_ERR_NOT_INITIALIZED &&
+          mrtos_shell_feed("help", 4) == MRTOS_ERR_NOT_INITIALIZED,
+          "shell compiled out: exec/feed report NOT_INITIALIZED");
+#endif
+
+    printf("--- version ---\n");
+    check(MRTOS_VERSION_MAJOR == 1 && MRTOS_VERSION_MINOR == 2,
+          "kernel version 1.2.x");
 
     /* ---- report ---- */
     printf("=====================\n");
