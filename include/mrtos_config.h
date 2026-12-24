@@ -123,6 +123,38 @@
 #endif
 
 /* ------------------------------------------------------------------ */
+/* Execution trace recorder (opt-in, OFF by default)                   */
+/* ------------------------------------------------------------------ */
+/* Set -DMRTOS_ENABLE_TRACE=1 to record scheduler events (create/
+ * dispatch/block/wake/timeout/exit) in a static ring; mrtos_trace_dump()
+ * prints the flight-recorder history. Disabled builds compile every
+ * trace point to a no-op: zero RAM, zero CPU cost. */
+#ifndef MRTOS_ENABLE_TRACE
+#define MRTOS_ENABLE_TRACE 0
+#endif
+#ifndef MRTOS_TRACE_DEPTH
+#ifdef MRTOS_PROFILE_TINY
+#define MRTOS_TRACE_DEPTH 32          /* x 12 B record, static            */
+#else
+#define MRTOS_TRACE_DEPTH 128
+#endif
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Watchdog channels                                                   */
+/* ------------------------------------------------------------------ */
+/* Maximum number of simultaneously registered watchdog channels
+ * (mrtos_wdt_register). Channels are caller-owned static structs; the
+ * cap only bounds the intrusive registry. */
+#ifndef MRTOS_WDT_CHANNELS
+#ifdef MRTOS_PROFILE_TINY
+#define MRTOS_WDT_CHANNELS 4
+#else
+#define MRTOS_WDT_CHANNELS 8
+#endif
+#endif
+
+/* ------------------------------------------------------------------ */
 /* Compiler optimization hints (no-ops on compilers without builtins)  */
 /* ------------------------------------------------------------------ */
 #if defined(__GNUC__) || defined(__clang__)
@@ -199,6 +231,10 @@ MRTOS_STATIC_ASSERT((MRTOS_TICKLESS_LIGHT_MAX) >= (MRTOS_TICKLESS_MIN_SLEEP),
                     "LIGHT window must allow at least one minimum sleep");
 MRTOS_STATIC_ASSERT((MRTOS_MAX_SERVICES) >= 1 && (MRTOS_MAX_SERVICES) <= 32,
                     "service count out of range");
+MRTOS_STATIC_ASSERT((MRTOS_TRACE_DEPTH) >= 8 && (MRTOS_TRACE_DEPTH) <= 4096,
+                    "trace ring depth out of range (8..4096 records)");
+MRTOS_STATIC_ASSERT((MRTOS_WDT_CHANNELS) >= 1 && (MRTOS_WDT_CHANNELS) <= 32,
+                    "watchdog channel count out of range");
 
 /* ------------------------------------------------------------------ */
 /* Deterministic timing policy                                         */

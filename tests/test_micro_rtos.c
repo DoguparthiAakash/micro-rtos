@@ -249,6 +249,28 @@ static uint8_t poolbuf[128];            /* 12 B blocks -> 8 x 16 B blocks */
 /* --- deferred ring logger --- */
 static uint8_t logbuf[512];             /* 4 x 128 B record slots         */
 
+/* --- watchdog channels --- */
+static mrtos_wdt_t wdt_a, wdt_b;
+static volatile int g_wdt_fires;
+static mrtos_wdt_t *g_wdt_fired_w;
+static void wdt_expiry_cb(mrtos_wdt_t *w, void *arg)
+{
+    (void)arg;
+    g_wdt_fires++;
+    g_wdt_fired_w = w;
+}
+
+/* --- execution trace recorder --- */
+#if MRTOS_ENABLE_TRACE
+static volatile int g_tr_done;
+static void trace_task(void *arg)       /* create/block/dispatch/exit     */
+{
+    (void)arg;
+    mrtos_task_delay_ms(20);
+    g_tr_done = 1;
+}
+#endif
+
 /* --- tickless idle / power manager --- */
 static volatile uint32_t g_pw_wake, g_pw_target;
 static volatile int g_pw_ok;
@@ -597,6 +619,66 @@ static void runner_task(void *arg)
           "CRC-16/CCITT-FALSE check value 0x29B1");
     check(mrtos_crc8("", 0) == 0x00, "CRC-8 of empty input is the init value");
     check(mrtos_crc16("", 0) == 0xFFFF, "CRC-16 of empty input is the init value");
+
+    printf("--- watchdog channels ---\n");
+    check(mrtos_wdt_count() == 0, "registry starts empty");
+    check(mrtos_wdt_register(NULL, "x", 10, 0, NULL, NULL) == MRTOS_ERR_INVALID_PARAM,
+          "NULL channel rejected");
+    check(mrtos_wdt_register(&wdt_a, "bad", 0, 0, NULL, NULL) == MRTOS_ERR_INVALID_PARAM,
+          "zero window rejected");
+    check(mrtos_wdt_register(&wdt_a, "sensor", MRTOS_MS_TO_TICKS(500), 0, NULL, NULL) == MRTOS_OK,
+          "channel A registered (500 ms window)");
+    check(mrtos_wdt_register(&wdt_b, "hwfeed", MRTOS_MS_TO_TICKS(80), MRTOS_WDT_F_RESET,
+                             wdt_expiry_cb, NULL) == MRTOS_OK,
+          "channel B registered (80 ms window, expiry cb)");
+    check(mrtos_wdt_register(&wdt_b, "dup", 100, 0, NULL, NULL) == MRTOS_ERR_INVALID_PARAM,
+          "double registration rejected");
+    check(mrtos_wdt_count() == 2, "registry counts channels");
+    check(mrtos_wdt_kick(&wdt_a) == MRTOS_OK, "kick channel A");
+    check(mrtos_wdt_remaining(&wdt_a) > 0,
+          "remaining time positive right after kick");
+    check(mrtos_wdt_check() == 0, "health scan: nothing expired yet");
+
+    mrtos_task_delay_ms(120);           /* B is never kicked: window lapses */
+    check(mrtos_wdt_check() == 1, "stalled channel detected on scan");
+    check(g_wdt_fires == 1 && g_wdt_fired_w == &wdt_b,
+          "expiry callback invoked for the stalled channel");
+    check(wdt_b.expiries == 1, "expiry counted on the channel");
+    check(mrtos_wdt_check() == 0,
+          "re-armed channel does not re-fire immediately");
+    check(mrtos_wdt_kick(&wdt_b) == MRTOS_OK, "stalled channel kicked");
+    mrtos_wdt_dump();                   /* visual: channel table          */
+
+    check(mrtos_wdt_unregister(&wdt_a) == MRTOS_OK, "unregister channel A");
+    check(mrtos_wdt_unregister(&wdt_b) == MRTOS_OK, "unregister channel B");
+    check(mrtos_wdt_unregister(&wdt_a) == MRTOS_ERR_INVALID_PARAM,
+          "double unregister rejected");
+    mrtos_task_delay_ms(600);           /* far past A's 500 ms window     */
+    check(mrtos_wdt_check() == 0, "unregistered channels never expire");
+    check(mrtos_wdt_count() == 0, "registry empty again");
+
+    printf("--- execution trace recorder ---\n");
+#if MRTOS_ENABLE_TRACE
+    check(mrtos_trace_total() > 0, "scheduler events recorded since boot");
+    check(mrtos_trace_count() > 0 && mrtos_trace_count() <= MRTOS_TRACE_DEPTH,
+          "ring holds the recent history");
+    check(mrtos_trace_total() >= mrtos_trace_count(),
+          "total counts every record ever written");
+    mrtos_trace_reset();
+    check(mrtos_trace_count() == 0 && mrtos_trace_total() == 0 &&
+          mrtos_trace_dropped() == 0, "reset clears ring and counters");
+    g_tr_done = 0;
+    mrtos_task_create(&tA, "tracer", trace_task, NULL, 3);
+    for (int i = 0; i < 40 && !g_tr_done; i++)
+        mrtos_task_delay_ms(25);
+    check(g_tr_done == 1, "traced helper task ran");
+    check(mrtos_trace_total() >= 4,
+          "create/block/dispatch/wake/exit recorded");
+    mrtos_trace_dump();                 /* visual: flight recorder        */
+#else
+    check(mrtos_trace_count() == 0 && mrtos_trace_total() == 0,
+          "trace compiled out: zero records, zero RAM");
+#endif
 
     printf("--- stack guard + per-task accounting ---\n");
     check(mrtos_task_stack_free(NULL) == 0, "NULL task handled");
