@@ -17,7 +17,7 @@
 #include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
-#define MRTOS_VERSION_MINOR 2
+#define MRTOS_VERSION_MINOR 3
 #define MRTOS_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -318,6 +318,32 @@ mrtos_power_mode_t mrtos_power_get_mode(void);
 void               mrtos_power_stats(mrtos_power_stats_t *out);
 
 /* ------------------------------------------------------------------ */
+/* Execution trace recorder (opt-in: -DMRTOS_ENABLE_TRACE=1)           */
+/* ------------------------------------------------------------------ */
+/* Records the scheduler events (create/dispatch/block/wake/timeout/exit)
+ * in a static ring with tick stamps — a flight recorder for "what was
+ * the kernel doing right before the fault?". Compiled out unless the
+ * MRTOS_ENABLE_TRACE build flag is set: disabled builds carry zero RAM
+ * and zero CPU cost (the trace points become no-ops), and the API
+ * below reports an empty trace. mrtos_trace_dump() prints the ring
+ * oldest-first through mrtos_dbg_print(); records reference the task
+ * TCBs, so dump resolves the task names. */
+typedef enum {
+    MRTOS_TRACE_CREATE   = 0,       /* task created & readied            */
+    MRTOS_TRACE_DISPATCH = 1,       /* task given the CPU                */
+    MRTOS_TRACE_BLOCK    = 2,       /* task blocked (wait/delay)         */
+    MRTOS_TRACE_WAKE     = 3,       /* task readied by a wake-up         */
+    MRTOS_TRACE_TIMEOUT  = 4,       /* task readied by wait timeout      */
+    MRTOS_TRACE_EXIT     = 5        /* task terminated                   */
+} mrtos_trace_event_t;
+
+void     mrtos_trace_dump(void);        /* print the ring, oldest first  */
+void     mrtos_trace_reset(void);       /* clear the ring + counters     */
+uint32_t mrtos_trace_count(void);       /* records currently stored      */
+uint32_t mrtos_trace_dropped(void);     /* records lost to ring overrun  */
+uint32_t mrtos_trace_total(void);       /* records ever written          */
+
+/* ------------------------------------------------------------------ */
 /* Compile-time optimization knobs                                     */
 /* ------------------------------------------------------------------ */
 /* Report the build configuration the kernel was compiled with. */
@@ -484,6 +510,47 @@ uint32_t    mrtos_svc_check_health(void);   /* scan registry; returns # of
                                              * faulted (or restarted) svcs */
 uint32_t    mrtos_svc_count_running(void);
 void        mrtos_svc_dump(void);           /* full registry report       */
+
+/* ------------------------------------------------------------------ */
+/* Watchdog channels — deadline monitor for tasks, drivers and ISRs    */
+/* ------------------------------------------------------------------ */
+/* A watchdog channel is a named deadline contract: the owner kicks it
+ * periodically with mrtos_wdt_kick() (ISR-safe) and a health scan
+ * (mrtos_wdt_check(), from a monitor task or the tick hook) detects
+ * any channel that has not been kicked within its window. On expiry
+ * the channel's callback runs (MRTOS_WDT_F_RESET) — feed a hardware
+ * watchdog, log, restart the offending worker — and the channel is
+ * re-armed; MRTOS_WDT_F_ONESHOT instead disables it after the first
+ * expiry. Complementary to the service manager (which manages tasks):
+ * channels can guard ISRs, driver queues and code paths without a TCB.
+ * Zero heap: the caller owns the static mrtos_wdt_t. */
+typedef struct mrtos_wdt mrtos_wdt_t;
+typedef void (*mrtos_wdt_fn_t)(mrtos_wdt_t *w, void *arg);
+
+#define MRTOS_WDT_F_RESET    0x01    /* invoke cb on expiry              */
+#define MRTOS_WDT_F_ONESHOT  0x02    /* disable after the first expiry   */
+
+struct mrtos_wdt {
+    const char       *name;
+    uint32_t          window;           /* ticks allowed between kicks  */
+    volatile uint32_t last_kick;        /* tick of the last kick        */
+    uint32_t          expiries;         /* expiries detected so far     */
+    uint8_t           flags;            /* MRTOS_WDT_F_*                */
+    bool              registered;
+    mrtos_wdt_fn_t    cb;               /* expiry callback (may be NULL)*/
+    void             *arg;
+    struct mrtos_wdt *next;             /* registry link (intrusive)    */
+};
+
+mrtos_err_t mrtos_wdt_register(mrtos_wdt_t *w, const char *name,
+                               uint32_t window, uint8_t flags,
+                               mrtos_wdt_fn_t cb, void *arg);
+mrtos_err_t mrtos_wdt_unregister(mrtos_wdt_t *w);
+mrtos_err_t mrtos_wdt_kick(mrtos_wdt_t *w);     /* ISR-safe              */
+uint32_t    mrtos_wdt_remaining(const mrtos_wdt_t *w);  /* ticks to expiry   */
+uint32_t    mrtos_wdt_check(void);  /* scan registry; returns # expired   */
+uint32_t    mrtos_wdt_count(void);  /* registered channels                */
+void        mrtos_wdt_dump(void);   /* full channel report                */
 
 /* Critical sections (port-level: mask the tick source) */
 uint32_t mrtos_enter_critical(void);
