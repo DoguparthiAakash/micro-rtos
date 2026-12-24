@@ -34,6 +34,16 @@ static volatile uint32_t g_jitter_events;
 void mrtos__scheduler_loop(void);
 void mrtos__fault_task_exit(void);
 
+/* Scheduler trace instrumentation (trace.c). Pushes happen only where
+ * the kernel critical section is already held; the macro compiles to
+ * nothing when the feature is disabled. */
+#if MRTOS_ENABLE_TRACE
+void mrtos__trace_push(uint8_t ev, const mrtos_tcb_t *t);
+#define MRTOS_TRACE(ev, t) mrtos__trace_push((ev), (t))
+#else
+#define MRTOS_TRACE(ev, t) ((void)0)
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Ready / wait / delay list helpers                                   */
 /* ------------------------------------------------------------------ */
@@ -150,6 +160,7 @@ mrtos_err_t mrtos__block_current(mrtos_tcb_t **wait_list, uint32_t timeout)
     if (wait_list) wait_push(wait_list, t);
     t->state = MRTOS_TASK_BLOCKED;
     t->timed_out = false;
+    MRTOS_TRACE(MRTOS_TRACE_BLOCK, t);
     if (timeout != MRTOS_WAIT_FOREVER) delay_insert(t, timeout);
     g_current = NULL;
     mrtos_exit_critical(cs);
@@ -165,13 +176,17 @@ void mrtos__unblock_ready(mrtos_tcb_t *t)
         delay_remove(t);
         t->delay_next = NULL;
         ready_push(t);
+        MRTOS_TRACE(MRTOS_TRACE_WAKE, t);
     }
 }
 
 void mrtos__wake(mrtos_tcb_t *t)
 {
     uint32_t cs = mrtos_enter_critical();
-    if (t->state == MRTOS_TASK_BLOCKED) unblock(t);
+    if (t->state == MRTOS_TASK_BLOCKED) {
+        unblock(t);
+        MRTOS_TRACE(MRTOS_TRACE_WAKE, t);
+    }
     mrtos_exit_critical(cs);
 }
 
@@ -211,6 +226,7 @@ static void process_ticks(void)
             if (t->wait_list) wait_remove(t->wait_list, t);
             t->wait_list = NULL;
             t->timed_out = true;
+            MRTOS_TRACE(MRTOS_TRACE_TIMEOUT, t);
             record_jitter(t);
             ready_push(t);
         }
@@ -232,6 +248,7 @@ void mrtos__scheduler_loop(void)
 
         cs = mrtos_enter_critical();
         mrtos_tcb_t *t = ready_pop();
+        if (t) MRTOS_TRACE(MRTOS_TRACE_DISPATCH, t);
         mrtos_exit_critical(cs);
 
         if (t == NULL) {
@@ -294,6 +311,7 @@ void mrtos_init(void)
 #endif
     g_started = false;
     mrtos__timer_init();
+    mrtos_trace_init();
     port_init();
 }
 
@@ -331,6 +349,7 @@ mrtos_err_t mrtos_task_create(mrtos_tcb_t *task, const char *name,
     port_task_setup(task, slot, entry, param);
 
     cs = mrtos_enter_critical();
+    MRTOS_TRACE(MRTOS_TRACE_CREATE, task);
     ready_push(task);
     mrtos_exit_critical(cs);
     return MRTOS_OK;
@@ -363,6 +382,7 @@ void mrtos_task_exit(void)
     mrtos_tcb_t *t = g_current;
     if (t) {
         t->state = MRTOS_TASK_TERMINATED;
+        MRTOS_TRACE(MRTOS_TRACE_EXIT, t);
         for (int i = 0; i < MRTOS_MAX_TASKS; i++)
             if (g_pool[i] == t) { g_pool[i] = NULL; break; }
         /* detach from any wait/delay list it may still be on */
@@ -424,6 +444,7 @@ void mrtos_task_suspend(mrtos_tcb_t *task)
     }
     t->state = MRTOS_TASK_SUSPENDED;
     t->next = NULL;
+    MRTOS_TRACE(MRTOS_TRACE_SUSPEND, t);
     if (t == g_current) {
         g_current = NULL;
         mrtos_exit_critical(cs);
@@ -436,7 +457,10 @@ void mrtos_task_suspend(mrtos_tcb_t *task)
 void mrtos_task_resume(mrtos_tcb_t *task)
 {
     uint32_t cs = mrtos_enter_critical();
-    if (task && task->state == MRTOS_TASK_SUSPENDED) ready_push(task);
+    if (task && task->state == MRTOS_TASK_SUSPENDED) {
+        ready_push(task);
+        MRTOS_TRACE(MRTOS_TRACE_RESUME, task);
+    }
     mrtos_exit_critical(cs);
 }
 
@@ -445,6 +469,47 @@ mrtos_tcb_t *mrtos_task_current(void) { return g_current; }
 mrtos_prio_t mrtos_task_priority(mrtos_tcb_t *task)
 {
     return task ? task->priority : (mrtos_prio_t)0;
+}
+
+/* Locate a live task by its (truncated) name; NULL when unknown. */
+mrtos_tcb_t *mrtos_task_find_by_name(const char *name)
+{
+    if (!name || !name[0]) return NULL;
+    mrtos_tcb_t *found = NULL;
+    uint32_t cs = mrtos_enter_critical();
+    for (int i = 0; i < MRTOS_MAX_TASKS; i++) {
+        if (g_pool[i] && strncmp(g_pool[i]->name, name, MRTOS_NAME_LEN) == 0) {
+            found = g_pool[i];
+            break;
+        }
+    }
+    mrtos_exit_critical(cs);
+    return found;
+}
+
+/* Number of live user tasks (idle not counted; == stats.tasks). */
+uint32_t mrtos_task_count(void)
+{
+    uint32_t n = 0;
+    uint32_t cs = mrtos_enter_critical();
+    for (int i = 0; i < MRTOS_MAX_TASKS; i++)
+        if (g_pool[i]) n++;
+    mrtos_exit_critical(cs);
+    return n;
+}
+
+/* Cumulative CPU load since boot: 100% minus the idle share of all
+ * ticks. The idle loop counts one tick per pass, so the figure is an
+ * honest approximation (the same accounting mrtos_get_stats() uses). */
+uint32_t mrtos_cpu_load_pct(void)
+{
+    uint32_t cs = mrtos_enter_critical();
+    uint32_t ticks = g_ticks;
+    uint32_t idle  = g_idle_ticks;
+    mrtos_exit_critical(cs);
+    if (ticks == 0) return 0;
+    uint32_t idle_pct = (uint32_t)(((uint64_t)idle * 100u) / ticks);
+    return idle_pct >= 100u ? 0u : (100u - idle_pct);
 }
 
 /* Re-queue a READY task at a new priority (mutex priority inheritance). */

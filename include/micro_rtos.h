@@ -17,7 +17,7 @@
 #include <setjmp.h>
 
 #define MRTOS_VERSION_MAJOR 1
-#define MRTOS_VERSION_MINOR 1
+#define MRTOS_VERSION_MINOR 2
 #define MRTOS_VERSION_PATCH 0
 
 /* ------------------------------------------------------------------ */
@@ -210,6 +210,9 @@ void     mrtos_task_suspend(mrtos_tcb_t *task);
 void     mrtos_task_resume(mrtos_tcb_t *task);
 mrtos_tcb_t *mrtos_task_current(void);
 mrtos_prio_t mrtos_task_priority(mrtos_tcb_t *task);
+mrtos_tcb_t *mrtos_task_find_by_name(const char *name);   /* NULL if none   */
+uint32_t     mrtos_task_count(void);                      /* live user tasks */
+uint32_t     mrtos_cpu_load_pct(void);                    /* 0..100 since boot */
 uint32_t mrtos_tick_count(void);
 uint32_t mrtos_uptime_ms(void);
 
@@ -255,6 +258,10 @@ mrtos_err_t mrtos_queue_init(mrtos_queue_t *q, void *buf,
 mrtos_err_t mrtos_queue_send(mrtos_queue_t *q, const void *item, uint32_t timeout);
 mrtos_err_t mrtos_queue_recv(mrtos_queue_t *q, void *item, uint32_t timeout);
 size_t      mrtos_queue_count(const mrtos_queue_t *q);
+mrtos_err_t mrtos_queue_peek(mrtos_queue_t *q, void *item);   /* head copy;
+                             * MRTOS_ERR_TIMEOUT when empty (non-blocking)   */
+mrtos_err_t mrtos_queue_flush(mrtos_queue_t *q);              /* drop all;
+                             * wakes every blocked sender                    */
 
 /* Stream buffer (SPSC) */
 mrtos_err_t mrtos_stream_init(mrtos_stream_t *s, void *buf, size_t size);
@@ -263,6 +270,8 @@ mrtos_err_t mrtos_stream_write(mrtos_stream_t *s, const void *data,
 mrtos_err_t mrtos_stream_read(mrtos_stream_t *s, void *data,
                               size_t len, uint32_t timeout);
 size_t      mrtos_stream_count(const mrtos_stream_t *s);
+mrtos_err_t mrtos_stream_flush(mrtos_stream_t *s);            /* drop all;
+                             * wakes every blocked sender                    */
 
 /* Work queue */
 mrtos_err_t mrtos_workq_init(mrtos_workq_t *w);
@@ -295,6 +304,57 @@ void mrtos_get_stats(mrtos_stats_t *out);
 /* ------------------------------------------------------------------ */
 /* Report the build configuration the kernel was compiled with. */
 const char *mrtos_build_info(void);
+
+/* ------------------------------------------------------------------ */
+/* Scheduler trace (opt-in: -DMRTOS_ENABLE_TRACE=1)                    */
+/* ------------------------------------------------------------------ */
+/* Tick-stamped record of every task lifecycle event, stored in a
+ * static ring (MRTOS_TRACE_DEPTH records, oldest overwritten first).
+ * The kernel instruments create/dispatch/block/wake/timeout/suspend/
+ * resume/exit paths; dump on demand after a fault or from the shell.
+ * Compiled out unless enabled: stubs return 0 / false /
+ * MRTOS_ERR_NOT_INITIALIZED, so nothing lands on the device unless
+ * you ask for it. */
+typedef enum {
+    MRTOS_TRACE_CREATE   = 0,   /* task created and readied             */
+    MRTOS_TRACE_DISPATCH = 1,   /* task taken off the ready queue       */
+    MRTOS_TRACE_BLOCK    = 2,   /* task blocked on a wait list / delay  */
+    MRTOS_TRACE_WAKE     = 3,   /* blocked task readied by a wake       */
+    MRTOS_TRACE_TIMEOUT  = 4,   /* timed wait expired                   */
+    MRTOS_TRACE_SUSPEND  = 5,   /* task suspended                       */
+    MRTOS_TRACE_RESUME   = 6,   /* task resumed                         */
+    MRTOS_TRACE_EXIT     = 7    /* task terminated                      */
+} mrtos_trace_ev_t;
+
+typedef struct {
+    uint32_t tick;                          /* tick at the event           */
+    uint8_t  ev;                            /* mrtos_trace_ev_t            */
+    uint8_t  prio;                          /* task priority (0xFF = none) */
+    uint8_t  state;                         /* mrtos_task_state_t at event */
+    char     name[MRTOS_NAME_LEN];          /* task name copy              */
+} mrtos_trace_rec_t;
+
+mrtos_err_t mrtos_trace_init(void);         /* done by mrtos_init()        */
+void        mrtos_trace_dump(void);         /* print ring, oldest first    */
+void        mrtos_trace_clear(void);
+uint32_t    mrtos_trace_count(void);        /* records currently stored    */
+uint32_t    mrtos_trace_dropped(void);      /* records overwritten on wrap */
+uint32_t    mrtos_trace_total(void);        /* records ever recorded       */
+bool        mrtos_trace_get(uint32_t index, mrtos_trace_rec_t *out);
+                                            /* 0 = oldest stored record    */
+
+/* ------------------------------------------------------------------ */
+/* Diagnostics shell (opt-in: -DMRTOS_ENABLE_SHELL=1)                  */
+/* ------------------------------------------------------------------ */
+/* Line-oriented command console over any byte transport: init with a
+ * caller-owned static line buffer, feed received bytes (any chunking,
+ * LF or CRLF line endings), commands print via mrtos_dbg_print().
+ * Compiled out unless enabled: stubs return MRTOS_ERR_NOT_INITIALIZED. */
+mrtos_err_t mrtos_shell_init(void *linebuf, size_t size);   /* size >= 16  */
+mrtos_err_t mrtos_shell_feed(const char *data, size_t len); /* returns the
+                             * result of the last completed line            */
+mrtos_err_t mrtos_shell_exec(const char *line);             /* one command;
+                             * MRTOS_ERR_INVALID_PARAM for unknown/empty    */
 
 /* ------------------------------------------------------------------ */
 /* Fault handling: try/catch-style error unwinding (setjmp based)      */

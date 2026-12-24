@@ -138,6 +138,29 @@ static void monitor_task(void *arg)
     /* ps-style task table: state, CPU share, stack watermarks */
     mrtos_task_dump();
 
+#if MRTOS_ENABLE_TRACE
+    /* scheduler trace: the tick-stamped event ring since boot */
+    SAY("[mon   ] scheduler trace (last %lu events, %lu dropped):\n",
+        (unsigned long)mrtos_trace_count(),
+        (unsigned long)mrtos_trace_dropped());
+    mrtos_trace_dump();
+#else
+    SAY("[mon   ] trace compiled out (build with: make demo TRACE=1)\n");
+#endif
+
+#if MRTOS_ENABLE_SHELL
+    /* diagnostics shell: commands run directly or fed byte by byte */
+    static char shbuf[MRTOS_SHELL_MAX_LINE];
+    mrtos_shell_init(shbuf, sizeof(shbuf));
+    SAY("[mon   ] shell demo:\n");
+    mrtos_shell_exec("uptime");
+    mrtos_shell_exec("load");
+    mrtos_shell_feed("fin", 3);         /* a command can arrive in chunks */
+    mrtos_shell_feed("d mon\n", 6);
+#else
+    SAY("[mon   ] shell compiled out (build with: make demo SHELLMOD=1)\n");
+#endif
+
     mrtos_stats_t s;
     mrtos_get_stats(&s);
     printf("[mon   ] uptime=%lu ms ticks=%lu switches=%lu tasks=%lu idle=%lu\n",

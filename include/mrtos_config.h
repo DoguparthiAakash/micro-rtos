@@ -85,6 +85,30 @@
 #define MRTOS_BUS_MAX_PAYLOAD   64      /* bytes per frame payload       */
 #endif
 
+/* Scheduler trace (opt-in, OFF by default): tick-stamped event ring for
+ * post-mortem scheduling analysis; dump on demand or from the shell.
+ * Enable with -DMRTOS_ENABLE_TRACE=1. RAM cost when enabled is
+ * MRTOS_TRACE_DEPTH * ~20 B (e.g. 64 x 20 B = 1280 B on 32-bit CPUs;
+ * shrink DEPTH on tiny targets). */
+#ifndef MRTOS_ENABLE_TRACE
+#define MRTOS_ENABLE_TRACE 0
+#endif
+#ifndef MRTOS_TRACE_DEPTH
+#define MRTOS_TRACE_DEPTH 64    /* stored records (oldest overwritten)   */
+#endif
+
+/* Diagnostics shell (opt-in, OFF by default): line-oriented command
+ * console over any byte transport; commands print via the weak
+ * mrtos_dbg_print(). Enable with -DMRTOS_ENABLE_SHELL=1. The line
+ * buffer is caller-owned static memory; MRTOS_SHELL_MAX_LINE bounds
+ * the command + argument length. */
+#ifndef MRTOS_ENABLE_SHELL
+#define MRTOS_ENABLE_SHELL 0
+#endif
+#ifndef MRTOS_SHELL_MAX_LINE
+#define MRTOS_SHELL_MAX_LINE 96 /* max command line length               */
+#endif
+
 /* Service manager (always available; zero heap usage). */
 #ifndef MRTOS_MAX_SERVICES
 #ifdef MRTOS_PROFILE_TINY
@@ -173,6 +197,11 @@ MRTOS_STATIC_ASSERT((MRTOS_TRY_DEPTH) >= 1 && (MRTOS_TRY_DEPTH) <= 16,
                     "try/catch nesting depth out of range");
 MRTOS_STATIC_ASSERT((MRTOS_MAX_SERVICES) >= 1 && (MRTOS_MAX_SERVICES) <= 32,
                     "service count out of range");
+MRTOS_STATIC_ASSERT((MRTOS_TRACE_DEPTH) >= 8 && (MRTOS_TRACE_DEPTH) <= 4096,
+                    "trace depth out of range (8..4096 records)");
+MRTOS_STATIC_ASSERT((MRTOS_SHELL_MAX_LINE) >= 16 &&
+                    (MRTOS_SHELL_MAX_LINE) <= 512,
+                    "shell line buffer out of range (16..512 bytes)");
 
 /* ------------------------------------------------------------------ */
 /* Deterministic timing policy                                         */
