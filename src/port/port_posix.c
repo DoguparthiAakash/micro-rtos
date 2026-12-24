@@ -150,15 +150,19 @@ void port_start(void)
     mrtos__scheduler_loop();                /* runs on the caller thread */
 }
 
-/* ---- tick thread: only increments the pending counter ---- */
+/* ---- tick thread: only increments the pending counter ----
+ * During tickless windows (port_sleep_ticks) the counter is suppressed:
+ * the power manager credits the slept ticks in one step on wake, so the
+ * thread must not double-count that window. */
 static volatile bool g_tick_run;
+static volatile bool g_tick_suppressed;
 static void *tick_thread(void *arg)
 {
     uint32_t rate = (uint32_t)(intptr_t)arg;
     long us = 1000000L / (rate ? rate : 1);
     while (g_tick_run) {
         usleep(us);
-        mrtos__tick_pending_inc();
+        if (!g_tick_suppressed) mrtos__tick_pending_inc();
     }
     return NULL;
 }
@@ -179,6 +183,22 @@ void port_tick_stop(void)
 void port_idle(void)
 {
     usleep(1000);
+}
+
+/* ---- tickless sleep: suppress the tick thread, sleep, report ----
+ * Simulates a low-power timer: the periodic tick is stopped for the
+ * sleep window, the wall-time is slept in one usleep, and the whole
+ * ticks slept are returned so the kernel credits them in one step
+ * (mrtos__tick_advance). Wake-up events (interrupts on real hardware)
+ * would end the sleep early and return a smaller tick count. */
+uint32_t port_sleep_ticks(uint32_t ticks)
+{
+    long us = 1000000L / (MRTOS_TICK_RATE_HZ ? MRTOS_TICK_RATE_HZ : 1);
+    if (ticks == 0) return 0;
+    g_tick_suppressed = true;
+    usleep((useconds_t)(us * (long)ticks));
+    g_tick_suppressed = false;
+    return ticks;
 }
 
 /* ---- stack guard override: report the real host pthread stack ----

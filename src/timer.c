@@ -34,6 +34,23 @@ void mrtos__timer_process(void)
     }
 }
 
+/* Earliest active-timer expiry, in ticks from now, +1 (used by the
+ * tickless power manager): 0 = no active timers, 1 = one is due right
+ * now (never sleep past it). */
+uint32_t mrtos__timer_next_deadline(void)
+{
+    uint32_t now = mrtos_tick_count();
+    uint32_t out = 0;
+    for (mrtos_timer_t *t = g_timers; t; t = t->next) {
+        if (!t->active) continue;
+        int32_t rel = (int32_t)(t->expiry - now);
+        if (rel <= 0) return 1;
+        uint32_t cand = (uint32_t)rel + 1u;
+        if (out == 0 || cand < out) out = cand;
+    }
+    return out;
+}
+
 mrtos_err_t mrtos_timer_create(mrtos_timer_t *t, const char *name,
                                mrtos_timer_type_t type, uint32_t period_ms,
                                mrtos_timer_cb_t cb, void *arg)

@@ -35,6 +35,29 @@ void port_tick_stop(void);
 /* Idle: save power / let the port breathe between ticks. */
 void port_idle(void);
 
+/* ---- Tickless idle (optional; power manager) ----
+ * Stop the tick source, put the CPU into a low-power sleep for up to
+ * `ticks` ticks (or until an interrupt/wake source fires), restart the
+ * tick source, and return the number of whole ticks slept that the
+ * kernel must credit (the kernel advances its tick counter by that
+ * amount). Ports that do NOT stop their tick source must return 0 so
+ * the normal tick accounting continues — no double counting.
+ * Weak default (kernel.c): does not stop anything, returns 0. */
+uint32_t port_sleep_ticks(uint32_t ticks);
+
+/* ---- Kernel-internal services used by optional kernel modules ---- */
+/* Earliest timed wake-up (delayed task head), in ticks from now, +1.
+ * 0 = nothing pending; 1 = an event is due right now (never sleep). */
+uint32_t mrtos__next_deadline(void);
+/* Credit `n` ticks that elapsed while the tick source was stopped. */
+void mrtos__tick_advance(uint32_t n);
+/* Earliest active software-timer expiry, same encoding as above. */
+uint32_t mrtos__timer_next_deadline(void);
+/* Idle hook: strong version lives in src/power.c (tickless manager);
+ * the kernel provides a weak no-op default. Called by the idle task
+ * between the user idle hook and port_idle(). */
+void mrtos__power_idle(void);
+
 /* ---- Stack guard (optional override) ----
  * The kernel fills every task stack with MRTOS_STACK_FILL_WORD at creation
  * and parks MRTOS_STACK_CANARY_WORD at the bottom word. The weak default
