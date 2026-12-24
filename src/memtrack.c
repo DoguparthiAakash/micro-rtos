@@ -10,6 +10,8 @@
  *     blocks (leaks)
  *   - mrtos_mem_defrag() coalesces every adjacent free block
  *   - mrtos_mem_dump() prints a complete pool map for diagnosis
+ *   - mrtos_mem_check() verifies the allocator's invariants (header
+ *     chain, coalescing, accounting) and catches corruption
  *
  * All operations run inside a critical section, so the allocator is
  * callable from any task.
@@ -194,6 +196,64 @@ uint32_t mrtos_mem_leak_count(void)
     uint32_t l = g_leaks;
     mrtos_exit_critical(cs);
     return l;
+}
+
+/* Integrity walk: verify the header chain (magic, bounds, exact total
+ * size), the coalescing invariant (no two adjacent free blocks) and —
+ * on a structurally sound chain — the accounting cross-check (used
+ * bytes and outstanding blocks must match the counters). Catches the
+ * classic failure modes: payload overruns that clobber the next
+ * header, sizes corrupted past the pool end, double-free bookkeeping
+ * drift and silent leaks. Returns false when the pool is damaged. */
+bool mrtos_mem_check(mrtos_mem_health_t *out)
+{
+    mrtos_mem_health_t h;
+    memset(&h, 0, sizeof(h));
+    bool ok = true;
+
+    uint32_t cs = mrtos_enter_critical();
+    if (!g_mem_ready) {
+        h.errors = 1;
+        ok = false;
+    } else {
+        uint8_t *raw = g_pool;
+        bool prev_free = false;
+        while (raw < g_pool_end) {
+            blk_hdr_t *b = (blk_hdr_t *)raw;
+            if (!hdr_ok(b)) {
+                h.errors++;
+                h.first_bad_offset = (size_t)(raw - g_pool);
+                ok = false;
+                break;
+            }
+            if (!b->used) {
+                h.blocks_free++;
+                h.bytes_free += b->size;
+                if (prev_free) {            /* adjacent free blocks: the   */
+                    h.errors++;             /* allocator always merges     */
+                    ok = false;
+                }
+                prev_free = true;
+            } else {
+                h.blocks_used++;
+                h.bytes_used += b->size;
+                prev_free = false;
+            }
+            raw += HDR_SIZE + b->size;
+        }
+        if (raw != g_pool_end) {            /* chain must tile the pool    */
+            h.errors++;                     /* exactly: a corrupted size   */
+            ok = false;                     /* jumps the walk past the end */
+        }
+        if (ok && (g_used != h.bytes_used || g_leaks != h.blocks_used)) {
+            h.errors++;                     /* accounting drift            */
+            ok = false;
+        }
+    }
+    mrtos_exit_critical(cs);
+
+    if (out) *out = h;
+    return ok;
 }
 
 /* Memory dumper: complete pool map + accounting + leak report. */
