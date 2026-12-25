@@ -6,7 +6,9 @@ Derived from [TinyOS](https://github.com/cmc-labo/tinyos-rtos) (MIT) and shrunk
 to the core kernel — then extended with capabilities the original did not have
 as part of its core: direct-to-task notifications, a deferred work queue, a
 byte stream buffer, runtime hooks, scalable kernel profiles and fully static
-memory (zero heap, zero dynamic allocation).
+memory (zero heap, zero dynamic allocation) — plus an execution trace
+recorder, watchdog deadline channels, a tickless power manager, sticky
+notifications and CRC utilities added in v1.2.
 
 ## Design goals
 
@@ -55,6 +57,14 @@ memory (zero heap, zero dynamic allocation).
 - **Inter-device communication bus** (ESP-NOW-style): CRC-protected frames,
   publish/subscribe, peer tracking, broadcast — *disabled by default*,
   enabled with `-DMRTOS_ENABLE_NETBUS=1` — new
+- **Execution trace recorder** (kernel flight recorder, opt-in) — new in v1.2
+- **Watchdog channels** (deadline monitor for tasks, drivers and ISRs) — new in v1.2
+- **Tickless power manager** (RUN/LIGHT/DEEP idle modes, opt-in) — new in v1.2
+- **CRC utilities** (CRC-8/CRC-16-CCITT, zero tables) — new in v1.2
+- **Sticky notifications** (a notify that lands before the wait is held,
+  not lost) — fixed semantics in v1.2
+- **Benchmark suite** (`make bench`: context switch, semaphore, queue,
+  mutex, stream costs) — new in v1.2
 - Kernel profiles: `MRTOS_PROFILE_STD` (8 tasks / 8 priorities) and
   `MRTOS_PROFILE_TINY` (4 tasks / 4 priorities / 384 B stacks / 100 Hz tick)
 
@@ -257,6 +267,99 @@ for diagnostics. Start/stop are cheap suspend/resume operations, so no
 task-pool slots churn. `mrtos_svc_dump()` prints the whole registry
 (state, last beat, window, restarts). Zero heap usage; works on TINY.
 
+## Execution trace recorder
+
+`src/trace.c` is the kernel's flight recorder. Build with
+`-DMRTOS_ENABLE_TRACE=1` (`make trace`) and the scheduler's hot paths
+report create / dispatch / block / wake / timeout / exit events into a
+static ring of `MRTOS_TRACE_DEPTH` records:
+
+```c
+mrtos_trace_reset();
+/* ... run ... */
+mrtos_trace_dump();          /* causal history, oldest first          */
+printf("total=%u dropped=%u\n", mrtos_trace_total(), mrtos_trace_dropped());
+```
+
+A full ring overwrites the oldest records and counts the drops, so the
+dump always shows the most recent history — typically the moments right
+before a fault. Records are written under the kernel critical section,
+so they stay consistent from task, scheduler and ISR contexts.
+Disabled builds pay zero RAM and zero CPU: the trace points compile to
+no-ops and stub APIs keep applications linking.
+
+## Watchdog channels
+
+Complementary to the service manager: channels guard ISRs, driver
+queues, sensor polls — code paths that have no TCB:
+
+```c
+static mrtos_wdt_t  wdt;
+
+static void wdt_expired(mrtos_wdt_t *w, void *arg) { /* recover/log */ }
+
+mrtos_wdt_register(&wdt, "sensor", MRTOS_MS_TO_TICKS(200),
+                   MRTOS_WDT_F_RESET, wdt_expired, NULL);
+
+/* owner, every cycle: */
+mrtos_wdt_kick(&wdt);
+
+/* periodic health scan (monitor task / tick hook): */
+if (mrtos_wdt_check()) /* a deadline was missed; callbacks already ran */;
+```
+
+Expired channels are re-armed inside the scan (no repeat firing); the
+`MRTOS_WDT_F_RESET` callback runs after the scan released the lock, so
+it may call back into the kernel. `MRTOS_WDT_F_ONESHOT` latches the
+fault: the channel leaves the registry after its first expiry.
+Kicks are ISR-safe, tick arithmetic is wrap-safe, zero heap.
+
+## Power manager (tickless idle)
+
+Opt-in (`-DMRTOS_ENABLE_TICKLESS=1`; the POSIX port implements the
+required `port_sleep_ticks()`): the idle task stops the tick source for
+bounded windows while deadlines and timers stay exact:
+
+```c
+mrtos_power_set_mode(MRTOS_POWER_LIGHT);   /* short tickless windows */
+mrtos_power_set_mode(MRTOS_POWER_DEEP);    /* long windows           */
+mrtos_power_set_mode(MRTOS_POWER_RUN);     /* periodic tick as before */
+
+mrtos_power_stats_t ps;
+mrtos_power_stats(&ps);   /* sleep_events / sleep_ticks / sleep_max */
+```
+
+The manager asks the kernel for the next deadline (delayed tasks,
+blocking timeouts) and the timer module for the earliest expiry, sleeps
+up to that point — never past an event already due — and credits the
+ticks the port reports as slept, so wakes and timers fire exactly on
+time and the jitter accounting keeps working across windows. Ports that
+cannot stop their tick source return 0 and the manager never takes a
+window. Disabled builds use the kernel's weak no-op — zero overhead.
+
+## CRC utilities
+
+```c
+uint8_t  c8  = mrtos_crc8(buf, len);    /* CRC-8 poly 0x07 (netbus) */
+uint16_t c16 = mrtos_crc16(buf, len);   /* CRC-16/CCITT-FALSE       */
+```
+
+Bit-at-a-time implementations: zero tables, zero heap, a handful of
+code bytes — suitable for every profile including TINY.
+`check("123456789")` is `0xF4` (CRC-8) and `0x29B1` (CRC-16).
+
+## Benchmarks
+
+```sh
+make bench
+```
+
+Measures the scheduler and IPC primitive costs on the POSIX simulator:
+context switch (notification round-trip), semaphore post+wait round
+trip, queue send+recv, uncontended mutex lock+unlock and stream
+throughput. Host-relative numbers — meant for comparing primitives and
+catching regressions.
+
 ## Inter-device communication bus (opt-in, OFF by default)
 
 Devices running micro-rtos can talk to each other ESP-NOW-style over any
@@ -299,13 +402,19 @@ device unless you ask for it.
 ## Build and run
 
 ```sh
-make test      # build + run automated test suite (50 checks)
+make test      # build + run automated test suite (79 checks)
 make demo      # build + run the feature demo
+make bench     # build + run the microbenchmark suite
 make tiny      # build the whole suite with the TINY profile
+make trace     # test suite with trace recorder + tickless idle enabled
 make size      # size-optimized build (-Os, dead-code stripped)
 make net       # test suite with the inter-device bus enabled (opt-in)
 make clean
 ```
+
+Every push and pull request runs the full matrix (default, demo, bench,
+TINY, trace, netbus, size, plus an ASan/UBSan build) in GitHub Actions
+(`.github/workflows/ci.yml`); the trace build runs 91 checks.
 
 ## Example
 
@@ -344,6 +453,10 @@ src/memtrack.c            static heap, memory dumper, leak detection
 src/pool.c                fixed-block memory pool (deterministic O(1))
 src/log.c                 deferred ring logger (crash-safe diagnostics)
 src/service.c             service manager: lifecycle, heartbeat, restart
+src/trace.c               execution trace recorder (opt-in, off by default)
+src/watchdog.c            watchdog deadline channels
+src/power.c               tickless idle power manager (opt-in)
+src/crc.c                 CRC-8 / CRC-16-CCITT utilities
 src/netbus.c              inter-device bus (opt-in, off by default)
 src/port/port.h           port contract (+ optional stack query hook)
 src/port/port_posix.c     POSIX simulator port (tested)
@@ -353,6 +466,7 @@ src/port/port_riscv.c     RISC-V RV32 port (reference)
 src/port/port_avr.c       AVR port (reference)
 tests/test_micro_rtos.c   automated test suite
 examples/demo.c           feature demo
+examples/bench.c          microbenchmark suite (make bench)
 ```
 
 ## License

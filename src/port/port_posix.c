@@ -152,15 +152,35 @@ void port_start(void)
 
 /* ---- tick thread: only increments the pending counter ---- */
 static volatile bool g_tick_run;
+static volatile bool g_tick_suppressed;     /* tickless idle in progress */
 static void *tick_thread(void *arg)
 {
     uint32_t rate = (uint32_t)(intptr_t)arg;
     long us = 1000000L / (rate ? rate : 1);
     while (g_tick_run) {
         usleep(us);
-        mrtos__tick_pending_inc();
+        if (!g_tick_suppressed)
+            mrtos__tick_pending_inc();
     }
     return NULL;
+}
+
+/* ---- tickless idle: suppress the tick thread and sleep ----
+ * The tick thread skips its increments while the suppression flag is
+ * set; port_sleep_ticks() returns the requested count and the kernel
+ * credits exactly that (host usleep overshoot is at most a few ms of
+ * real-time drift on the simulator — tick-space accounting stays
+ * exact). Ports with real tick suppression do the same with hardware
+ * timers. */
+uint32_t port_sleep_ticks(uint32_t ticks)
+{
+    if (ticks == 0) return 0;
+    long us = (long)(((uint64_t)ticks * 1000000ull + MRTOS_TICK_RATE_HZ - 1)
+                     / MRTOS_TICK_RATE_HZ);
+    g_tick_suppressed = true;
+    usleep(us);
+    g_tick_suppressed = false;
+    return ticks;
 }
 
 void port_tick_start(uint32_t rate_hz)

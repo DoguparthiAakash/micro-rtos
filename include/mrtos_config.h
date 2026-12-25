@@ -96,6 +96,54 @@
 
 #define MRTOS_SVC_F_AUTO_RESTART 0x01   /* health check restarts faults  */
 
+/* Execution trace recorder (opt-in, OFF by default): the kernel's
+ * flight recorder. Enable with -DMRTOS_ENABLE_TRACE=1; the scheduler
+ * then reports create/dispatch/block/wake/timeout/exit events into a
+ * static ring of MRTOS_TRACE_DEPTH records. Disabled builds pay zero
+ * RAM and zero CPU — the trace points compile to no-ops. */
+#ifndef MRTOS_ENABLE_TRACE
+#define MRTOS_ENABLE_TRACE 0
+#endif
+#ifndef MRTOS_TRACE_DEPTH
+#ifdef MRTOS_PROFILE_TINY
+#define MRTOS_TRACE_DEPTH 16
+#else
+#define MRTOS_TRACE_DEPTH 32
+#endif
+#endif
+
+/* Watchdog channels (deadline monitor for tasks, drivers and ISRs;
+ * always available). The caller owns the static mrtos_wdt_t; the
+ * registry is an intrusive list capped by MRTOS_WDT_CHANNELS. */
+#ifndef MRTOS_WDT_CHANNELS
+#ifdef MRTOS_PROFILE_TINY
+#define MRTOS_WDT_CHANNELS 4
+#else
+#define MRTOS_WDT_CHANNELS 8
+#endif
+#endif
+
+#define MRTOS_WDT_F_RESET   0x01        /* call the callback on expiry   */
+#define MRTOS_WDT_F_ONESHOT 0x02        /* latch: disable after 1st fire */
+
+/* Tickless idle / power manager (opt-in, OFF by default): the idle task
+ * stops the tick source for bounded windows (LIGHT / DEEP modes) while
+ * deadlines and timer expiries keep firing exactly on time. Enable with
+ * -DMRTOS_ENABLE_TICKLESS=1; the port must implement port_sleep_ticks().
+ * Disabled builds use the kernel's weak no-op — zero overhead. */
+#ifndef MRTOS_ENABLE_TICKLESS
+#define MRTOS_ENABLE_TICKLESS 0
+#endif
+#ifndef MRTOS_TICKLESS_MAX_SLEEP
+#define MRTOS_TICKLESS_MAX_SLEEP 1000   /* DEEP: max ticks per window    */
+#endif
+#ifndef MRTOS_TICKLESS_LIGHT_MAX
+#define MRTOS_TICKLESS_LIGHT_MAX 50     /* LIGHT: max ticks per window   */
+#endif
+#ifndef MRTOS_TICKLESS_MIN_SLEEP
+#define MRTOS_TICKLESS_MIN_SLEEP 3      /* skip windows shorter than this */
+#endif
+
 /* Milliseconds -> kernel ticks, rounded up (profile-aware: 100 Hz TINY
  * vs 1000 Hz STD give different tick counts for the same delay). */
 #define MRTOS_MS_TO_TICKS(ms) \
@@ -173,6 +221,10 @@ MRTOS_STATIC_ASSERT((MRTOS_TRY_DEPTH) >= 1 && (MRTOS_TRY_DEPTH) <= 16,
                     "try/catch nesting depth out of range");
 MRTOS_STATIC_ASSERT((MRTOS_MAX_SERVICES) >= 1 && (MRTOS_MAX_SERVICES) <= 32,
                     "service count out of range");
+MRTOS_STATIC_ASSERT((MRTOS_TRACE_DEPTH) >= 4 && (MRTOS_TRACE_DEPTH) <= 4096,
+                    "trace ring depth out of range");
+MRTOS_STATIC_ASSERT((MRTOS_WDT_CHANNELS) >= 1 && (MRTOS_WDT_CHANNELS) <= 64,
+                    "watchdog channel count out of range");
 
 /* ------------------------------------------------------------------ */
 /* Deterministic timing policy                                         */
